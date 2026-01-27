@@ -1,0 +1,518 @@
+# Copyright 2023 ETH Zurich and University of Bologna.
+# Licensed under the Apache License, Version 2.0, see LICENSE for details.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Author: Luca Colagrande <colluca@iis.ee.ethz.ch>
+"""Convenience functions and classes for data generation scripts."""
+
+
+import argparse
+import json5
+import pathlib
+import struct
+from datetime import datetime
+import torch
+import numpy as np
+import pyflexfloat as ff
+import humanize
+
+# Maximum available size in TCDM (in bytes)
+TCDM_HEAP_SIZE = 112 * 1024
+
+
+def emit_license():
+    """Emit license header.
+
+    Returns:
+        A header string.
+    """
+
+    s = (f"// Copyright {datetime.now().year} ETH Zurich and University of Bologna.\n"
+         f"// Licensed under the Apache License, Version 2.0, see LICENSE for details.\n"
+         f"// SPDX-License-Identifier: Apache-2.0\n")
+    return s
+
+
+# Enum value can be a string or an integer, this function uniformizes the result to integers only
+def _integer_precision_t(prec):
+    if isinstance(prec, str):
+        return {'FP64': 8, 'FP32': 4, 'FP16': 2, 'FP8': 1}[prec]
+    else:
+        return prec
+
+
+def size_from_precision_t(prec):
+    """Return the size in bytes of a `precision_t` type.
+
+    Args:
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    return _integer_precision_t(prec)
+
+
+def ff_desc_from_precision_t(prec):
+    """Convert `precision_t` type to a FlexFloat descriptor.
+
+    Args:
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    precision_t_to_ff_desc_map = {
+        8: 'fp64',
+        4: 'fp32',
+        2: 'fp16',
+        1: 'e5m2'
+    }
+    return precision_t_to_ff_desc_map[_integer_precision_t(prec)]
+
+
+def torch_type_from_precision_t(prec):
+    """Convert `precision_t` type to PyTorch type.
+
+    Args:
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    precision_t_to_torch_type_map = {
+        8: torch.float64,
+        4: torch.float32,
+        2: torch.float16,
+        1: torch.float8_e4m3fn
+    }
+    return precision_t_to_torch_type_map[_integer_precision_t(prec)]
+
+
+def numpy_type_from_precision_t(prec):
+    """Convert `precision_t` type to PyTorch type.
+
+    Args:
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    # Types which have a direct correspondence in Numpy
+    precision_t_to_numpy_type_map = {
+        8: np.float64,
+        4: np.float32,
+        2: np.float16
+    }
+    prec = _integer_precision_t(prec)
+    assert prec != 1, "No direct correspondence between FP8 and Numpy"
+    return precision_t_to_numpy_type_map[prec]
+
+
+# Returns the C type representing a floating-point value of the specified precision
+def ctype_from_precision_t(prec):
+    """Convert `precision_t` type to a C type string.
+
+    Args:
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    precision_t_to_ctype_map = {
+        8: 'double',
+        4: 'float',
+        2: '__fp16',
+        1: '__fp8'
+    }
+    return precision_t_to_ctype_map[_integer_precision_t(prec)]
+
+
+def generate_random_array(size, prec='FP64', seed=None):
+    """Consistent random array generation for Snitch experiments.
+
+    Samples values between -1 and 1 from a uniform distribution and
+    of the exact specified type, e.g. actual 64-bit doubles.
+
+    This function ensures that e.g. power measurements are not skewed
+    by using integer values in the FPU.
+
+    Args:
+        size: Tuple of array dimensions.
+        prec: A value of type `precision_t`. Accepts both enum strings
+            (e.g. "FP64") and integer enumeration values (e.g. 8).
+    """
+    # Generate in 64b precision and then cast down
+    rand = np.random.default_rng(seed=seed).random(size=size, dtype=np.float64) * 2 - 1
+    # Generate FlexFloat array for 8b floats, casted from 16b Numpy array
+    if _integer_precision_t(prec) == 1:
+        return ff.array(rand.astype(np.float16), ff_desc_from_precision_t(prec))
+    else:
+        return rand.astype(numpy_type_from_precision_t(prec))
+
+
+def flatten(array):
+    """Flatten various array types with a homogeneous API.
+
+    Args:
+        array: Can be a Numpy array, a PyTorch tensor or a nested list.
+    """
+    if isinstance(array, np.ndarray):
+        return array.flatten()
+    elif isinstance(array, torch.Tensor):
+        return array.numpy().flatten()
+    elif isinstance(array, list):
+        return np.array(array).flatten()
+    # if scalar return it as a list
+    elif isinstance(array, np.generic):
+        return np.array([array]).flatten()
+    else:
+        raise TypeError(f"Unsupported type: {type(array)}")
+
+
+def _variable_attributes(alignment=None, section=None):
+    attributes = ''
+    if alignment:
+        attributes = f'__attribute__ ((aligned ({alignment})))'
+    if section:
+        attributes += f' __attribute__ ((section ("{section}")))'
+    return attributes
+
+
+def _alias_dtype(dtype):
+    # Split declaration specifier into individual tokens
+    tokens = dtype.strip().split()
+
+    # Alias only the type specifier, ignoring any storage specifiers like `extern`
+    if tokens[-1] == '__fp8':
+        tokens[-1] = 'char'
+
+    return ' '.join(tokens)
+
+
+def format_array_declaration(dtype, uid, shape, alignment=None, section=None):
+    attributes = _variable_attributes(alignment, section)
+    s = f'{_alias_dtype(dtype)} {uid}'
+    for dim in shape:
+        s += f'[{dim}]'
+    if attributes:
+        s += f' {attributes};'
+    else:
+        s += ';'
+    return s
+
+
+# In the case of dtype __fp8, array field expects a dictionary of
+# sign, exponent and mantissa arrays
+def format_array_definition(dtype, uid, array, alignment=None, section=None):
+    # Definition starts with the declaration stripped off of the terminating semicolon
+    s = format_array_declaration(dtype, uid, array.shape, alignment, section)[:-1]
+    s += ' = '
+    s += format_array_initializer(dtype, array)
+    s += ';'
+    return s
+
+
+def format_scalar_initializer(scalar):
+    if isinstance(scalar, bool):
+        return str(int(scalar))
+    else:
+        return str(scalar)
+
+
+def format_scalar_definition(dtype, uid, scalar):
+    s = format_scalar_declaration(dtype, uid)[:-1]
+    s += f' = {format_scalar_initializer(scalar)};'
+    return s
+
+
+def format_scalar_declaration(dtype, uid, alignment=None, section=None):
+    attributes = _variable_attributes(alignment, section)
+    s = f'{_alias_dtype(dtype)} {uid}'
+    if attributes:
+        s += f' {attributes};'
+    else:
+        s += ';'
+    return s
+
+
+def format_array_initializer(dtype, array):
+    s = '{\n'
+    array = flatten(array)
+    for el in array:
+        if dtype == '__fp8':
+            el_str = f'{hex(el.bits())}'
+        else:
+            el_str = f'{el}'
+        s += f'\t{el_str},\n'
+    s += '}'
+    return s
+
+
+def format_struct_definition(dtype, uid, map):
+    def format_value(value):
+        if isinstance(value, list):
+            return format_array_initializer('str', value)
+        else:
+            return format_scalar_initializer(value)
+
+    filtered_map = {key: value for key, value in map.items() if value is not None and value != ''}
+
+    formatted_items = [
+        f'\t.{key} = {format_value(value)}'
+        for key, value in filtered_map.items()
+    ]
+    s = f'{_alias_dtype(dtype)} {uid} = {{\n'
+    s += ',\n'.join(formatted_items)
+    s += '\n};'
+    return s
+
+
+def format_ifdef_wrapper(macro, body):
+    s = f'#ifdef {macro}\n'
+    s += f'{body}\n'
+    s += f'#endif // {macro}\n'
+    return s
+
+
+def from_buffer(byte_array, ctype='uint32_t'):
+    """Get structured data from raw bytes.
+
+    If `ctype` is a C type string, it returns a homogeneous list of the
+    specified type from the raw data, using numpy's `from_buffer` method.
+    Note that if `ctype` is equal to `__fp8`, given that there is no
+    native fp8 format in Numpy, an array of FlexFloat objects is returned.
+
+    Alternatively, a dictionary can be passed to `ctype` to extract a
+    struct from the raw data. In this case, it returns a dictionary with
+    the same keys as in `ctype`. The values in the `ctype` dictionary
+    should be format strings compatible with Python's `struct` library.
+    The order of the keys in the `ctype` dictionary should reflect the
+    order in which the variables appear in the raw data.
+    """
+    # Types which have a direct correspondence in Numpy
+    NP_DTYPE_FROM_CTYPE = {
+        'uint32_t': np.uint32,
+        'double': np.float64,
+        'float': np.float32,
+        '__fp16': np.float16
+    }
+
+    if isinstance(ctype, dict):
+        # byte_array assumed little-endian
+        struct_fields = ctype.keys()
+        fmt_specifiers = ctype.values()
+        fmt_string = ''.join(fmt_specifiers)
+        field_values = struct.unpack(f'<{fmt_string}', byte_array)
+        return dict(zip(struct_fields, field_values))
+    elif ctype in NP_DTYPE_FROM_CTYPE.keys():
+        dtype = NP_DTYPE_FROM_CTYPE[ctype]
+        return np.frombuffer(byte_array, dtype=dtype)
+    elif ctype == '__fp8':
+        return ff.frombuffer(byte_array, 'e5m2')
+
+
+class DataGen:
+    """Base data generator class.
+
+    Base data generator class which can be inherited to easily develop a
+    custom data generator script for any kernel.
+    """
+
+    def parser(self):
+        """Default argument parser for data generation scripts.
+
+        It is an instance of the `ArgumentParser` class from the `argparse`
+        module. Subclasses can extend this and add custom arguments via
+        the parser's `add_argument()` method.
+        """
+        parser = argparse.ArgumentParser(description='Generate data for kernels')
+        parser.add_argument(
+            "-c", "--cfg",
+            type=pathlib.Path,
+            required=True,
+            help='Select param config file kernel'
+        )
+        parser.add_argument(
+            '--section',
+            type=str,
+            help='Section to store matrices in')
+        parser.add_argument(
+            'output',
+            type=pathlib.Path,
+            help='Path of the output header file')
+        return parser
+
+    def parser(self):
+        parser = super().parser() if hasattr(super(), 'parser') else argparse.ArgumentParser(description='Generate data for SNN kernels on Snitch')
+        # Argomenti esistenti (--cfg, --section, output)
+        parser.add_argument(
+            "-c", "--cfg",
+            type=pathlib.Path,
+            required=True,
+            help='Select param config file kernel'
+        )
+        parser.add_argument(
+            '--section',
+            type=str,
+            help='Section to store matrices in')
+        parser.add_argument(
+            'output',
+            type=pathlib.Path,
+            help='Path of the output header file')
+        parser.add_argument('--rows', type=int, required=True, help='Number of rows for sparse activations (SNN input spikes)')
+        parser.add_argument('--cols', type=int, required=True, help='Number of columns for sparse (shared with dense rows)')
+        parser.add_argument('--out_cols', type=int, default=128, help='Number of output columns for dense weights QKV (e.g., head dimension)')
+        parser.add_argument('--density', type=float, default=0.02, help='Density of spikes (1 - sparsity)')
+        parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
+        parser.add_argument('--precision_dense', type=str, default='FP32', choices=['FP64', 'FP32', 'FP16'], help='Precision for dense weights')
+        return parser
+
+    def parse_args(self):
+        """Parse default data generation script arguments.
+
+        Returns the arguments passed to the data generation script, parsed
+        using the `parser()` method.
+        """
+        return self.parser().parse_args()
+
+    def emit_header(self, **param):
+        header = emit_license() + "\n\n"
+
+        # 1. Genera la matrice sparsa binaria CSR (attivazioni SNN)
+        a_vals, a_idcs, a_ptrs = self.generate_sparse_binary_csr(
+            rows=param['rows'],
+            cols=param['cols'],
+            density=param['density'],
+            seed=param['seed']
+        )
+
+        # 2. Genera la matrice densa dei pesi QKV
+        b_vals_flat, b_dense_shaped = self.generate_dense_weights(
+            in_cols=param['cols'],           # colonne pesi = colonne sparse
+            out_cols=param['out_cols'],      # dimensione head o neuroni output
+            precision=param['precision_dense'],
+            seed=param['seed']
+        )
+
+        # 3. Calcola il golden model (risultato atteso: activations @ weights)
+        golden_flat = self.compute_golden_model(a_vals, a_idcs, a_ptrs, b_dense_shaped)
+
+        # 4. Prepara array res vuoto (da riempire dal kernel)
+        res_elements = param['rows'] * param['out_cols']
+        res_empty = np.zeros(res_elements, dtype=np.float64)
+
+        # 5. Recupera la section per TCDM (es. ".l1" o None)
+        section = param.get('section')
+
+        # 6. Emit tutti gli array nel header C
+        header += format_array_definition('double', 'a_vals', a_vals, section=section) + "\n\n"
+        header += format_array_definition('uint16_t', 'a_idcs', a_idcs, section=section) + "\n\n"
+        header += format_array_definition('uint32_t', 'a_ptrs', a_ptrs, section=section) + "\n\n"
+        header += format_array_definition('double', 'b_vals', b_vals_flat, section=section) + "\n\n"
+        header += format_array_definition('double', 'golden_res', golden_flat, section=section) + "\n\n"
+        header += format_array_definition('double', 'res', res_empty, section=section) + "\n\n"
+
+        # 7. (Opzionale) Emit costanti utili per il kernel
+        header += f"#define ROWS {param['rows']}\n"
+        header += f"#define COLS {param['cols']}\n"
+        header += f"#define OUT_COLS {param['out_cols']}\n\n"
+
+        return header
+
+    def generate_sparse_binary_csr(self, rows, cols, density, seed):
+        import numpy as np  # Assumi già importato nel modulo
+        from datetime import datetime  # Per license, ma non serve qui
+        # Usa humanize e validate_tcdm_footprint (già nel modulo)
+
+        rng = np.random.default_rng(seed)
+        nnz_total = int(rows * cols * density + 0.5)  # Arrotonda per approssimare NNZ
+
+        if nnz_total == 0:
+            # Edge case: tutto zero (possibile in SNN con bassa activity)
+            return np.array([], dtype=np.float64), np.array([], dtype=np.uint16), np.zeros(rows + 1, dtype=np.uint32)
+
+        # Genera posizioni flat uniche (evita duplicati, efficiente per alta sparsità)
+        flat_positions = rng.choice(rows * cols, size=nnz_total, replace=False)
+
+        # Converti in row/col indices
+        row_indices = flat_positions // cols
+        col_indices = flat_positions % cols
+
+        # Ordina: prima per riga (row), poi per colonna (col) – requisito CSR per accessi sequenziali su Snitch
+        sort_order = np.lexsort((col_indices, row_indices))
+        row_indices = row_indices[sort_order]
+        col_indices = col_indices[sort_order]
+
+        # Costruisci a_ptrs (indptr): cumulativo di conteggi per riga
+        indptr = np.zeros(rows + 1, dtype=np.uint32)
+        unique_rows, row_counts = np.unique(row_indices, return_counts=True)
+        indptr[unique_rows + 1] = np.cumsum(row_counts)
+
+        # a_vals: tutti 1.0 (binari per spikes SNN, double per kernel)
+        a_vals = np.ones(nnz_total, dtype=np.float64)
+
+        # a_idcs: colonne come uint16 (assume cols < 2^16, ok per Snitch)
+        a_idcs = col_indices.astype(np.uint16)
+
+        # a_ptrs: indptr
+        a_ptrs = indptr
+
+        # Valida footprint TCDM (cruciale per Snitch cluster: evita overflow heap 112KB)
+        total_size = a_vals.nbytes + a_idcs.nbytes + a_ptrs.nbytes
+        validate_tcdm_footprint(total_size, silent=False)  # Stampa size human-readable
+
+        return a_vals, a_idcs, a_ptrs
+
+    def generate_dense_weights(self, in_cols, out_cols, precision, seed):
+        # Genera FP32 (o altra), valori -1..1, upcast a double per kernel
+        dense = generate_random_array((in_cols, out_cols), prec=precision, seed=seed + 1)  # Seed diverso per varietà
+        b_vals = dense.astype(np.float64).flatten(order='C')  # Row-major flatten per b_vals
+        
+        size = b_vals.nbytes
+        validate_tcdm_footprint(size)
+        print(f"Dense weights footprint: {humanize.naturalsize(size, binary=True)}")
+        
+        # Restituisci sia flatten che shaped per golden
+        return b_vals, dense  # dense shaped per golden model
+    
+    def compute_golden_model(self, a_vals, a_idcs, a_ptrs, dense_weights_shaped):
+        rows = a_ptrs.shape[0] - 1
+        out_cols = dense_weights_shaped.shape[1]
+        golden = np.zeros((rows, out_cols), dtype=np.float64)
+        
+        for r in range(rows):
+            start = a_ptrs[r]
+            end = a_ptrs[r+1]
+            # Poiché binari (1.0), somma le colonne selezionate
+            selected_cols = a_idcs[start:end]
+            golden[r] = np.sum(dense_weights_shaped[selected_cols], axis=0)
+        
+        return golden.flatten()  # Flatten per emit nel header
+
+    def main(self):
+        """Default main function for data generation scripts."""
+        args = self.parse_args()
+
+        # Load param config file
+        with args.cfg.open() as f:
+            param = json5.loads(f.read())
+        # Override con argomenti CLI
+        param['rows'] = args.rows
+        param['cols'] = args.cols
+        param['out_cols'] = args.out_cols
+        param['density'] = args.density
+        param['seed'] = args.seed
+        param['precision_dense'] = args.precision_dense
+        param['section'] = args.section
+
+        # Emit header file
+        with open(args.output, 'w') as f:
+            f.write(self.emit_header(**param))
+
+
+def validate_tcdm_footprint(size, silent=False):
+    """Check whether data of specified size fits in TCDM.
+
+    Throws an assertion error if the specified size exceeds the space
+    available for the heap in TCDM.
+
+    Args:
+        size: The size of the data in bytes.
+        silent: If True, will not print the size to stdout.
+    """
+    assert size < TCDM_HEAP_SIZE, \
+        f'Total heap space required {humanize.naturalsize(size, binary=True)} exceeds ' \
+        f'limit of {humanize.naturalsize(TCDM_HEAP_SIZE, binary=True)}'
+    if not silent:
+        print(f'Total heap space required {humanize.naturalsize(size, binary=True)}')
