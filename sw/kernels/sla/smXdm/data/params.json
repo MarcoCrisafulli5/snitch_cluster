@@ -1,0 +1,9 @@
+{
+    rows: 32,
+    cols: 128,
+    out_cols: 32,
+    density: 0.02,
+    seed: 42,
+    precision_dense: "FP32",
+    section: ".l1"
+}
