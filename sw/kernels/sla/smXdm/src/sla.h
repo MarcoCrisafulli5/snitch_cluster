@@ -2445,7 +2445,7 @@ static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d(
         "beq        t6, %[c3], 3f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 3 elems
 
         // Computes on ft3..ft7 (5 regs)
-        "frep.i     %[c2], 1, 3, 0b001  \n"
+        "frep.o     %[c2], 1, 3, 0b001  \n"
         "fmadd.d    ft5, ft1, ft0, %[f0]\n"
         "beq        t6, %[c4], 4f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 4 elems
         "addi       t6, t6, -5          \n"

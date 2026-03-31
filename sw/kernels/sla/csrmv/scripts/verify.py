@@ -8,21 +8,15 @@
 import sys
 
 from snitch.util.sim.verif_utils import Verifier
-from snitch.util.sim.data_utils_SNN import DataGen
 
-class SmXdmVerifier(Verifier):
+class csrmvVerfier(Verifier):
 
-    OUTPUT_UIDS = ['res']
+    OUTPUT_UIDS = ['res_vals']
 
     def get_actual_results(self):
-        return self.get_output_from_symbol('res', 'double')
+        return self.get_output_from_symbol('res_vals', 'double')
 
     def get_expected_results(self):
-        # a_vals = self.get_input_from_symbol('a_vals', 'double')
-        # a_idcs = self.get_input_from_symbol('a_idcs', 'uint16_t')
-        # a_ptrs = self.get_input_from_symbol('a_ptrs', 'uint32_t')
-        # b_vals = self.get_input_from_symbol('b_vals', 'double')
-        # return DataGen().compute_golden_model(a_vals, a_idcs, a_ptrs, b_vals)
         golden_res = self.get_input_from_symbol('golden_res', 'double')
         return golden_res
 
@@ -31,4 +25,4 @@ class SmXdmVerifier(Verifier):
 
 
 if __name__ == "__main__":
-    sys.exit(SmXdmVerifier().main())
+    sys.exit(csrmvVerfier().main())

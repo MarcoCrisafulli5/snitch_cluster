@@ -14,11 +14,20 @@ static __attribute__((noinline)) void sla_opt_sm16_dmp2_innerp_d(
     double *b_vals, uint32_t b_maj_stride, uint32_t b_min_shift,
     double *res, uint32_t res_maj_stride, uint32_t res_min_stride, uint32_t res_maj_len
 );
+
+static __attribute__((noinline)) void sla_ssr_sm16_dmp2_innerp_d(
+    double *a_vals, uint16_t *a_idcs, uint32_t *a_ptrs, uint32_t a_rows,
+    double *b_vals, uint32_t b_maj_stride, uint32_t b_min_shift,
+    double *res, uint32_t res_maj_stride, uint32_t res_min_stride, uint32_t res_maj_len
+);
+
+
 static __attribute__((noinline)) void sla_issr_sm16_dmp2_innerp_d(
     double *a_vals, uint16_t *a_idcs, uint32_t *a_ptrs, uint32_t a_rows,
     double *b_vals, uint32_t b_maj_stride, uint32_t b_min_shift,
     double *res, uint32_t res_maj_stride, uint32_t res_min_stride, uint32_t res_maj_len
 );
+
 
 int32_t ilog2(uint32_t x) {return 31-__builtin_clz(x);}
 
@@ -45,21 +54,27 @@ int main() {
         // Misurazione cicli
         start_cycle = snrt_mcycle();
         
-        // Chiamata al kernel ottimizzato
-        sla_opt_sm16_dmp2_innerp_d(
-            a_vals, a_idcs, a_ptrs, rows,
-            b_vals, b_maj_stride, b_min_shift,
-            res, res_maj_stride, res_min_stride, res_maj_len
-        );
+        // // Chiamata al kernel ottimizzato
+        // sla_opt_sm16_dmp2_innerp_d(
+        //     a_vals, a_idcs, a_ptrs, rows,
+        //     b_vals, b_maj_stride, b_min_shift,
+        //     res, res_maj_stride, res_min_stride, res_maj_len
+        // );
         
-        /*
-        // Chiamata al kernel issr
+       
+        // // Chiamata al kernel issr
         sla_issr_sm16_dmp2_innerp_d(
             a_vals, a_idcs, a_ptrs, rows,
             b_vals, b_maj_stride, b_min_shift,
             res, res_maj_stride, res_min_stride, res_maj_len
         );
-        */
+
+        // sla_ssr_sm16_dmp2_innerp_d(
+        //     a_vals, a_idcs, a_ptrs, rows,
+        //     b_vals, b_maj_stride, b_min_shift,
+        //     res, res_maj_stride, res_min_stride, res_maj_len
+        // );
+        
         end_cycle = snrt_mcycle();
         uint32_t cycles = end_cycle - start_cycle;
 

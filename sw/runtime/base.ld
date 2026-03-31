@@ -12,6 +12,8 @@ INCLUDE memory.ld
 SECTIONS
 {
 
+  .tcdm : { *(.tcdm) *(.l1) } >tcdm 
+
   /* Program code goes into L3 */
   .text :
   {
@@ -34,6 +36,8 @@ SECTIONS
     *(.rodata*)
     . = ALIGN(4);
   } >L3
+
+  __const_tcdm_start  = ORIGIN(tcdm); 
 
   /* HTIF section for FESVR */
   .htif         : { } >L3
@@ -101,6 +105,8 @@ SECTIONS
     *(.scommon)
   } >L3
 
+  __reg_barrier = 0x10020190;
+
   /* Uninitialized data section */
   .bss            :
   {
@@ -125,4 +131,6 @@ SECTIONS
     *(.dram)
     _edram = .;
   } >L3
+
+  __tcdm = ORIGIN(tcdm); 
 }

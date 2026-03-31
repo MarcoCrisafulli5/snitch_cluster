@@ -335,7 +335,7 @@ class DataGen:
 
     def parser(self):
         parser = super().parser() if hasattr(super(), 'parser') else argparse.ArgumentParser(description='Generate data for SNN kernels on Snitch')
-        # Argomenti esistenti (--cfg, --section, output)
+        # Existing arguments (--cfg, --section, output)
         parser.add_argument(
             "-c", "--cfg",
             type=pathlib.Path,
@@ -355,7 +355,8 @@ class DataGen:
         parser.add_argument('--out_cols', type=int, default=128, help='Number of output columns for dense weights QKV (e.g., head dimension)')
         parser.add_argument('--density', type=float, default=0.02, help='Density of spikes (1 - sparsity)')
         parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
-        parser.add_argument('--precision_dense', type=str, default='FP32', choices=['FP64', 'FP32', 'FP16'], help='Precision for dense weights')
+        parser.add_argument('--precision_dense', type=str, default='FP64', choices=['FP64', 'FP32', 'FP16'], help='Precision for dense weights')
+        parser.add_argument('--debug', action='store_true', help='Enable debug mode with 16x16 matrices and incremental values')
         return parser
 
     def parse_args(self):
@@ -369,33 +370,51 @@ class DataGen:
     def emit_header(self, **param):
         header = emit_license() + "\n\n"
 
-        # 1. Genera la matrice sparsa binaria CSR (attivazioni SNN)
-        a_vals, a_idcs, a_ptrs = self.generate_sparse_binary_csr(
-            rows=param['rows'],
-            cols=param['cols'],
-            density=param['density'],
-            seed=param['seed']
-        )
+        # Use debug generators if debug mode is enabled
+        if param.get('debug', False):
+            # 1. Generate debug sparse binary CSR matrix (SNN activations) with a predictable pattern
+            a_vals, a_idcs, a_ptrs = self.generate_sparse_binary_csr_debug(
+                rows=param['rows'],
+                cols=param['cols']
+            )
+            
+            # 2. Generate debug dense weight matrix (QKV weights) - DEBUG MODE (incremental values)
+            b_vals_flat, b_dense_shaped = self.generate_dense_weights_debug(
+                in_cols=param['cols'],
+                out_cols=param['out_cols']
+            )
+        else:
+            # 1. Generate sparse binary CSR matrix (SNN activations)
+            a_vals, a_idcs, a_ptrs = self.generate_sparse_binary_csr(
+                rows=param['rows'],
+                cols=param['cols'],
+                density=param['density'],
+                seed=param['seed']
+            )
 
-        # 2. Genera la matrice densa dei pesi QKV
-        b_vals_flat, b_dense_shaped = self.generate_dense_weights(
-            in_cols=param['cols'],           # colonne pesi = colonne sparse
-            out_cols=param['out_cols'],      # dimensione head o neuroni output
-            precision=param['precision_dense'],
-            seed=param['seed']
-        )
+            # 2. Generate dense weight matrix (QKV weights)
+            b_vals_flat, b_dense_shaped = self.generate_dense_weights(
+                in_cols=param['cols'],           # colonne pesi = colonne sparse
+                out_cols=param['out_cols'],      # dimensione head o neuroni output
+                precision=param['precision_dense'],
+                seed=param['seed']
+            )
 
-        # 3. Calcola il golden model (risultato atteso: activations @ weights)
+        # 3. Calculate the golden model (expected result: activations @ weights)
         golden_flat = self.compute_golden_model(a_vals, a_idcs, a_ptrs, b_dense_shaped)
 
-        # 4. Prepara array res vuoto (da riempire dal kernel)
+        # 4. Prepare empty result array (to be filled by the kernel)
         res_elements = param['rows'] * param['out_cols']
         res_empty = np.zeros(res_elements, dtype=np.float64)
 
-        # 5. Recupera la section per TCDM (es. ".l1" o None)
+        # 5. get section for TCDM (es. ".l1" o None)
         section = param.get('section')
 
-        # 6. Emit tutti gli array nel header C
+        header += f"#define A_ROWS {param['rows']}\n"
+        header += f"#define B_LEN {res_elements}\n" 
+        header += f"#define GOLD_LEN {res_elements}\n\n"
+
+        # 6. Emit array definitions for sparse matrix (a_vals, a_idcs, a_ptrs), dense weights (b_vals) and golden model (golden_res), res array (res)
         header += format_array_definition('double', 'a_vals', a_vals, section=section) + "\n\n"
         header += format_array_definition('uint16_t', 'a_idcs', a_idcs, section=section) + "\n\n"
         header += format_array_definition('uint32_t', 'a_ptrs', a_ptrs, section=section) + "\n\n"
@@ -403,7 +422,7 @@ class DataGen:
         header += format_array_definition('double', 'golden_res', golden_flat, section=section) + "\n\n"
         header += format_array_definition('double', 'res', res_empty, section=section) + "\n\n"
 
-        # 7. (Opzionale) Emit costanti utili per il kernel
+        # 7. (Opzionale) Emit macros for dimension used in kernel (es. ROWS, COLS, OUT_COLS)
         header += f"#define ROWS {param['rows']}\n"
         header += f"#define COLS {param['cols']}\n"
         header += f"#define OUT_COLS {param['out_cols']}\n\n"
@@ -411,60 +430,108 @@ class DataGen:
         return header
 
     def generate_sparse_binary_csr(self, rows, cols, density, seed):
-        import numpy as np  # Assumi già importato nel modulo
-        from datetime import datetime  # Per license, ma non serve qui
-        # Usa humanize e validate_tcdm_footprint (già nel modulo)
+        import numpy as np  
+        from datetime import datetime 
 
         rng = np.random.default_rng(seed)
-        nnz_total = int(rows * cols * density + 0.5)  # Arrotonda per approssimare NNZ
+        nnz_total = int(rows * cols * density + 0.5)
 
         if nnz_total == 0:
-            # Edge case: tutto zero (possibile in SNN con bassa activity)
+            # Edge case: no non-zero elements, return empty arrays with correct types and indptr of size rows+1
             return np.array([], dtype=np.float64), np.array([], dtype=np.uint16), np.zeros(rows + 1, dtype=np.uint32)
 
-        # Genera posizioni flat uniche (evita duplicati, efficiente per alta sparsità)
+        # Sample unique flat indices for non-zero elements
         flat_positions = rng.choice(rows * cols, size=nnz_total, replace=False)
 
-        # Converti in row/col indices
+        # Convert in row/col indices
         row_indices = flat_positions // cols
         col_indices = flat_positions % cols
 
-        # Ordina: prima per riga (row), poi per colonna (col) – requisito CSR per accessi sequenziali su Snitch
+        # Sort by row and then by column
         sort_order = np.lexsort((col_indices, row_indices))
         row_indices = row_indices[sort_order]
         col_indices = col_indices[sort_order]
 
-        # Costruisci a_ptrs (indptr): cumulativo di conteggi per riga
+        # Build a_ptrs (indptr): cumulative count per row, handling empty rows
         indptr = np.zeros(rows + 1, dtype=np.uint32)
         unique_rows, row_counts = np.unique(row_indices, return_counts=True)
         indptr[unique_rows + 1] = np.cumsum(row_counts)
+        # Forward-fill to handle empty rows: indptr must be monotonically non-decreasing
+        indptr = np.maximum.accumulate(indptr)
 
-        # a_vals: tutti 1.0 (binari per spikes SNN, double per kernel)
+        # a_vals set to 1.0 for binary matrix, as we only care about the presence of spikes, not their magnitude
         a_vals = np.ones(nnz_total, dtype=np.float64)
 
-        # a_idcs: colonne come uint16 (assume cols < 2^16, ok per Snitch)
+        # a_idcs: columns indices as uint16 (assumes cols < 2^16)
         a_idcs = col_indices.astype(np.uint16)
 
         # a_ptrs: indptr
         a_ptrs = indptr
 
-        # Valida footprint TCDM (cruciale per Snitch cluster: evita overflow heap 112KB)
+        # Validate total size against TCDM heap size and print it in human-readable format
         total_size = a_vals.nbytes + a_idcs.nbytes + a_ptrs.nbytes
-        validate_tcdm_footprint(total_size, silent=False)  # Stampa size human-readable
+        validate_tcdm_footprint(total_size, silent=False)
 
         return a_vals, a_idcs, a_ptrs
 
     def generate_dense_weights(self, in_cols, out_cols, precision, seed):
-        # Genera FP32 (o altra), valori -1..1, upcast a double per kernel
-        dense = generate_random_array((in_cols, out_cols), prec=precision, seed=seed + 1)  # Seed diverso per varietà
+        # Generate FP32 (o altra) precision random weights and then cast to the exact specified precision (e.g. FP16 o FP8) to ensure correct bit representation
+        dense = generate_random_array((in_cols, out_cols), prec=precision, seed=seed + 1) 
         b_vals = dense.astype(np.float64).flatten(order='C')  # Row-major flatten per b_vals
         
         size = b_vals.nbytes
         validate_tcdm_footprint(size)
         print(f"Dense weights footprint: {humanize.naturalsize(size, binary=True)}")
         
-        # Restituisci sia flatten che shaped per golden
-        return b_vals, dense  # dense shaped per golden model
+        # flattena and dense needed to compute golden model
+        return b_vals, dense
+    
+    def generate_sparse_binary_csr_debug(self, rows, cols):
+        """Generate simple debug sparse matrix with predictable pattern.
+        
+        Creates a sparse matrix where each row has exactly 2 non-zero elements
+        in alternating columns, making golden results easy to verify.
+        """
+        nnz_per_row = 2
+        nnz_total = rows * nnz_per_row
+        
+        # Create indices and values arrays
+        a_vals = np.ones(nnz_total, dtype=np.float64)
+        a_idcs = np.zeros(nnz_total, dtype=np.uint16)
+        a_ptrs = np.zeros(rows + 1, dtype=np.uint32)
+        
+        # Fill with predictable pattern: row i has non-zeros at columns (i, i+1) % cols
+        idx = 0
+        for r in range(rows):
+            a_ptrs[r] = idx
+            col1 = r % cols
+            col2 = (r + 1) % cols
+            a_idcs[idx] = col1
+            a_idcs[idx + 1] = col2
+            idx += 2
+        a_ptrs[rows] = nnz_total
+        
+        print(f'Debug sparse matrix: {rows}x{cols}, density={100*nnz_total/(rows*cols):.1f}%')
+        total_size = a_vals.nbytes + a_idcs.nbytes + a_ptrs.nbytes
+        validate_tcdm_footprint(total_size, silent=False)
+        
+        return a_vals, a_idcs, a_ptrs
+    
+    def generate_dense_weights_debug(self, in_cols, out_cols):
+        """Generate simple debug dense matrix with incremental values.
+        
+        Creates a matrix with incremental values (0.0, 1.0, 2.0, ...) for easy
+        manual verification of computation results.
+        """
+        # Create incremental values from 0 to (in_cols * out_cols - 1)
+        dense = np.arange(in_cols * out_cols, dtype=np.float64).reshape(in_cols, out_cols)
+        b_vals = dense.flatten(order='C')
+        
+        size = b_vals.nbytes
+        validate_tcdm_footprint(size)
+        print(f'Debug dense weights: {in_cols}x{out_cols} with incremental values [0..{in_cols*out_cols-1}]')
+        
+        return b_vals, dense
     
     def compute_golden_model(self, a_vals, a_idcs, a_ptrs, dense_weights_shaped):
         rows = a_ptrs.shape[0] - 1
@@ -474,11 +541,10 @@ class DataGen:
         for r in range(rows):
             start = a_ptrs[r]
             end = a_ptrs[r+1]
-            # Poiché binari (1.0), somma le colonne selezionate
             selected_cols = a_idcs[start:end]
             golden[r] = np.sum(dense_weights_shaped[selected_cols], axis=0)
         
-        return golden.flatten()  # Flatten per emit nel header
+        return golden.flatten()
 
     def main(self):
         """Default main function for data generation scripts."""
@@ -487,14 +553,21 @@ class DataGen:
         # Load param config file
         with args.cfg.open() as f:
             param = json5.loads(f.read())
-        # Override con argomenti CLI
-        param['rows'] = args.rows
-        param['cols'] = args.cols
-        param['out_cols'] = args.out_cols
+        # Override with CLI arguments if provided, otherwise use config values
+        if args.debug:
+            # Use smaller dimensions for debugging
+            param['rows'] = 16
+            param['cols'] = 16
+            param['out_cols'] = 16
+        else:
+            param['rows'] = args.rows
+            param['cols'] = args.cols
+            param['out_cols'] = args.out_cols
         param['density'] = args.density
         param['seed'] = args.seed
         param['precision_dense'] = args.precision_dense
         param['section'] = args.section
+        param['debug'] = args.debug
 
         # Emit header file
         with open(args.output, 'w') as f:
