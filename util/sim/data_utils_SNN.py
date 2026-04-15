@@ -334,7 +334,7 @@ class DataGen:
         return parser
 
     def parser(self):
-        parser = super().parser() if hasattr(super(), 'parser') else argparse.ArgumentParser(description='Generate data for SNN kernels on Snitch')
+        parser = argparse.ArgumentParser(description='Generate data for SNN kernels on Snitch')
         # Existing arguments (--cfg, --section, output)
         parser.add_argument(
             "-c", "--cfg",
@@ -350,9 +350,11 @@ class DataGen:
             'output',
             type=pathlib.Path,
             help='Path of the output header file')
-        parser.add_argument('--rows', type=int, required=True, help='Number of rows for sparse activations (SNN input spikes)')
-        parser.add_argument('--cols', type=int, required=True, help='Number of columns for sparse (shared with dense rows)')
-        parser.add_argument('--out_cols', type=int, default=128, help='Number of output columns for dense weights QKV (e.g., head dimension)')
+        
+        # Optional CLI overrides (read from config if not provided)
+        parser.add_argument('--rows', type=int, default=None, help='Number of rows for sparse activations (SNN input spikes)')
+        parser.add_argument('--cols', type=int, default=None, help='Number of columns for sparse (shared with dense rows)')
+        parser.add_argument('--out_cols', type=int, default=None, help='Number of output columns for dense weights QKV (e.g., head dimension)')
         parser.add_argument('--density', type=float, default=0.02, help='Density of spikes (1 - sparsity)')
         parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
         parser.add_argument('--precision_dense', type=str, default='FP64', choices=['FP64', 'FP32', 'FP16'], help='Precision for dense weights')
@@ -553,16 +555,21 @@ class DataGen:
         # Load param config file
         with args.cfg.open() as f:
             param = json5.loads(f.read())
-        # Override with CLI arguments if provided, otherwise use config values
+    
+        # Override with CLI arguments only if provided (not debug mode)
         if args.debug:
-            # Use smaller dimensions for debugging
             param['rows'] = 16
             param['cols'] = 16
             param['out_cols'] = 16
         else:
-            param['rows'] = args.rows
-            param['cols'] = args.cols
-            param['out_cols'] = args.out_cols
+            # Override config values with CLI args ONLY if they were explicitly provided
+            if hasattr(args, 'rows') and args.rows is not None:
+                param['rows'] = args.rows
+            if hasattr(args, 'cols') and args.cols is not None:
+                param['cols'] = args.cols
+            if hasattr(args, 'out_cols') and args.out_cols is not None:
+                param['out_cols'] = args.out_cols
+    
         param['density'] = args.density
         param['seed'] = args.seed
         param['precision_dense'] = args.precision_dense

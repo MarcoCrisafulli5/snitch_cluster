@@ -39,7 +39,7 @@ static inline void worker_row_loop(
     double res_init = 0.0;
     res_vals -= r_start;
     uint32_t scoop_size = ((r_pte-r_start) >> (uint32_t)LOG_SCOOPS_PER_BUF) + 1;
-    SSR_BEGIN
+    //SSR_BEGIN
     do {
         uint32_t r_scoop = __atomic_fetch_add(&info->row_idx, scoop_size, __ATOMIC_RELAXED);
         if (r_scoop >= r_pte) break;
@@ -56,7 +56,7 @@ static inline void worker_row_loop(
             #endif
         );
     } while (1);
-    SSR_END
+    //SSR_END
 }
 
 // Iterates over buffers as they are filled by FS

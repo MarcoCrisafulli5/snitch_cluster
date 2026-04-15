@@ -16,7 +16,7 @@
 #define VEC_LENGTH 3324
 
 #ifndef KTYPE
-#define KTYPE __sla_inl_c_sm16_dv_innerp_d
+#define KTYPE __sla_inl_issr_sm16_dv_innerp_d
 #endif
 
 #define SSR_BEGIN __RT_SSSR_BLOCK_BEGIN
