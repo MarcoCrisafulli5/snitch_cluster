@@ -209,8 +209,8 @@ class SNNAttentionDataGen(DataGen):
         b_vals = v_mat.flatten(order='F').astype(np.float64)
         b_len  = len(b_vals)   # = seq * head_dim
 
-        # Golden: K_T @ v_col[:, col] * sf  ->  [head_dim]
-        v_col  = v_mat[:, col].astype(np.float64)
+        # Golden: K_T @ v_col[:, 0] * sf  ->  [head_dim] (always start from first index of b_vals)
+        v_col  = v_mat[:, 0].astype(np.float64) #change to col if needed, but main.c uses column 0. We pass b_vals without stride 
         golden = compute_golden(k_t, v_col, scaling_factor)
 
         s  = f"#define A_ROWS         {a_rows}\n"

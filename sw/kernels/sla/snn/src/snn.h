@@ -2394,6 +2394,99 @@ static __attribute__((always_inline)) void __sla_inl_ssr_sm16_dv_innerp_d(
     __RT_SSSR_BLOCK_END
 }
 
+
+static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd(
+    double *    a_vals,
+    uint16_t *    a_idcs,
+    uint32_t *  a_ptrs,
+    uint32_t    a_rows,
+    double *    b_vals,
+    uint32_t    b_shift,
+    double *    res,
+    uint32_t    res_stride
+) {
+    const uint32_t* rlst = a_ptrs + a_rows;
+    __rt_sssr_cfg_write(__RT_SSSR_IDX_CFG(1,b_shift,0), 1, __RT_SSSR_REG_IDX_CFG);
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        // Load base row pointer
+        "lw         t4, 0(%[rptr])      \n"
+        // Handle empty cases
+        "lw         t6, 0(%[rlst])      \n"
+        "beq        %[rptr], %[rlst], 10f \n"   // No rows: exit
+        "beq        t4, t6, 55f         \n"     // No nonzeroes: go through motions to write zeros without SSR setup
+        // SSR setup
+        "sub        t6, t6, t4          \n"
+        "addi       t6, t6, -1          \n"     // prestore nnz-1
+        __RT_SSSR_SCFGWI(t6, 31, __RT_SSSR_REG_BOUND_0)
+        __RT_SSSR_SCFGWI(%[bval], 1, __RT_SSSR_REG_IDX_BASE)
+        //"li         t6, 8               \n"     // prestore 8
+        //__RT_SSSR_SCFGWI(t6, 0, __RT_SSSR_REG_STRIDE_0)
+        "slli       t6, t4, 1           \n"     //Indices offset: a_idcs + (first_nnz_index * 2) (uint16_t = 2 bytes)
+        "add        t6, %[aidc], t6     \n"     // offset indices to first row
+        __RT_SSSR_SCFGWI(t6, 1, __RT_SSSR_REG_RPTR_INDIR)
+       // "slli       t6, t4, 3           \n"     //a_vals are fp64 so each value is 8 bytes -> a_vals + (first_nnz_index * 8)
+       // "add        t6, %[aval], t6     \n"     // Offset values to first row
+       // __RT_SSSR_SCFGWI(t6, 0, __RT_SSSR_REG_RPTR_0)
+        // Prepare first iteration: load row end pointer, initialize ft3
+    "55: lw         t5, 4(%[rptr])      \n"
+        "fmv.d      ft3, %[f0]          \n"
+        "j          11f                 \n"
+        // Row loop reentry: iterate result
+    "9:  add        %[res], %[res], %[rstr]\n"
+        // Row loop start
+    "11: addi       %[rptr], %[rptr], 4 \n"
+        "ble        t5, t4, 0f          \n"     // a_ptrs[r+1] == a_ptrs[r] --> empty
+        "sub        t6, t5, t4          \n"
+        "mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "fadd.d    ft4, ft1, %[f0]\n"           //ft1 contains b_vals
+        "beq        t6, %[c1], 1f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 1 elem
+        "beq        t6, %[c2], 2f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 2 elems
+        "beq        t6, %[c3], 3f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 3 elems
+
+        // Computes on ft3..ft7 (5 regs)
+        "frep.o     %[c2], 1, 3, 0b001  \n"
+        "fadd.d    ft5, ft1, %[f0]\n"
+        "beq        t6, %[c4], 4f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 4 elems
+        "addi       t6, t6, -5          \n"
+        "frep.o     t6, 1, 4, 0b1001    \n"
+        "fadd.d    ft3, ft1, ft3  \n"
+        SLA_REDUCE_FT3_5(ft4)
+
+        "fmv.d      ft3, %[f0]          \n"     // Reset reg here to relax reduction dependency
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+        // For <4 elements, reduction not worth the overhead
+    "3:  fadd.d    ft4, ft1, ft4  \n"
+    "2:  fadd.d    ft4, ft1, ft4  \n"
+    "1:  fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "0:  mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "fsd        %[f0], 0 (%[res])   \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+
+        // For 4+ elements, reduce
+    "4:" SLA_REDUCE_FT4_4(ft4)
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "10:"
+        :   [rptr]"+&r"(a_ptrs), [res]"+&r"(res), [rlst]"+&r"(rlst)
+        :   [c1]"r"(1), [c2]"r"(2), [c3]"r"(3), [c4]"r"(4), [c5]"r"(5),
+             [aidc]"r"(a_idcs), [bval]"r"(b_vals), //removed [aval]"r"(a_vals)
+            [f0]"f"(0.0), [rstr]"r"(res_stride << 3)
+        :   "memory", "t4", "t5", "t6",
+            "ft3", "ft4", "ft5", "ft6", "ft7", "fs0"
+    );
+    __RT_SSSR_BLOCK_END
+}
+
+
 static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d(
     double *    a_vals,
     uint16_t *    a_idcs,
