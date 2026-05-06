@@ -1,0 +1,11 @@
+{
+    mode:"single",
+    k: "/repo/sw/kernels/sla/snn/data/k_chunks_transposed.json",
+    v: "/repo/sw/kernels/sla/snn/data/v_chunks.json",
+    scaling_factor:0.5,
+    section: ".data",
+    chunk: 0,
+    batch: 0,
+    head: 3,
+    col: 8
+}
