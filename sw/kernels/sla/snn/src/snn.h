@@ -34,6 +34,13 @@ typedef char v8f8 __attribute__((vector_size(8)));
 
 #define SLA_REDUCE_FT4_4(raccum)     "fadd.d  ft4, ft4, ft5  \n     fadd.d  ft6, ft6, ft7  \n     fadd.d  "#raccum", ft4, ft6 \n"
 
+#define SLA_VREDUCE_FT4_4(raccum)    "vfadd.s  ft4, ft4, ft5  \n    vfadd.s  ft6, ft6, ft7  \n    vfadd.s  "#raccum", ft4, ft6 \n"
+
+#define SLA_VREDUCE_FT3_5(raccum)    "vfadd.s  ft3, ft3, ft4  \n    vfadd.s  ft5, ft5, ft6  \n    vfadd.s  ft7, ft7, ft3  \n    vfadd.s  "#raccum", ft5, ft7 \n"
+
+#define SLA_VREDUCE_FT4_4_16(raccum)    "vfadd.h  ft4, ft4, ft5  \n    vfadd.h  ft6, ft6, ft7  \n    vfadd.h  "#raccum", ft4, ft6 \n"
+
+#define SLA_VREDUCE_FT3_5_16(raccum)     "vfadd.h  ft4, ft4, ft5  \n    vfadd.h  ft6, ft6, ft7  \n    vfadd.h  ft4, ft4, ft6  \n    vfadd.h  "#raccum", ft4, ft3 \n"
 // =====================
 // keep same column but change the b col
 // =====================
@@ -2390,6 +2397,187 @@ static __attribute__((always_inline)) void __sla_inl_ssr_sm16_dv_innerp_d(
         : [aptl]"r"(a_ptrsl), [aval]"r"(a_vals+a_ptrs0), [aidc]"r"(a_idcs), [bval]"r"(b_vals),
           [f0]"f"(0.0), [len]"r"(len), [rstr]"r"(res_stride << 3), [bshf]"r"(b_shift + 3)
         : "memory", "t0", "t1", "t2", "t3", "t5", "t6", "ft3", "ft4"
+    );
+    __RT_SSSR_BLOCK_END
+}
+
+static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd_simd16(
+    double *    a_vals,
+    uint16_t *    a_idcs,
+    uint32_t *  a_ptrs,
+    uint32_t    a_rows,
+    double *    b_vals,
+    uint32_t    b_shift,
+    double *    res,
+    uint32_t    res_stride
+) {
+    const uint32_t* rlst = a_ptrs + a_rows;
+    __rt_sssr_cfg_write(__RT_SSSR_IDX_CFG(1,b_shift,0), 1, __RT_SSSR_REG_IDX_CFG);
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        // Load base row pointer
+        "lw         t4, 0(%[rptr])      \n"
+        "vfcpka.h.s ft8, %[f0], %[f0]   \n"  // ft8[0:1] = 0.0h
+        "vfcpkb.h.s ft8, %[f0], %[f0]   \n"  // ft8[2:3] = 0.0h  (4-lane zero const)
+        // Handle empty cases
+        "lw         t6, 0(%[rlst])      \n"
+        "beq        %[rptr], %[rlst], 10f \n"   // No rows: exit
+        "beq        t4, t6, 55f         \n"     // No nonzeroes: go through motions to write zeros without SSR setup
+        // SSR setup
+        "sub        t6, t6, t4          \n"
+        "addi       t6, t6, -1          \n"     // prestore nnz-1
+        __RT_SSSR_SCFGWI(t6, 31, __RT_SSSR_REG_BOUND_0)
+        __RT_SSSR_SCFGWI(%[bval], 1, __RT_SSSR_REG_IDX_BASE)
+        "slli       t6, t4, 1           \n"
+        "add        t6, %[aidc], t6     \n"
+        __RT_SSSR_SCFGWI(t6, 1, __RT_SSSR_REG_RPTR_INDIR)
+        // Prepare first iteration: load row end pointer, initialize ft3
+    "55: lw         t5, 4(%[rptr])      \n"
+        // Initialize vector zero accumulator
+        "vfcpka.h.s ft3, %[f0], %[f0]   \n"
+        "vfcpkb.h.s ft3, %[f0], %[f0]   \n"  // ft3 = 4-lane zero accumulator
+        "j          11f                 \n"
+        // Row loop reentry: iterate result
+    "9:  add        %[res], %[res], %[rstr]\n"
+        // Row loop start
+    "11: addi       %[rptr], %[rptr], 4 \n"
+        "ble        t5, t4, 0f          \n"     // empty row
+        "sub        t6, t5, t4          \n"
+        "mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "vfadd.h    ft4, ft1, ft8    \n"    // ft4 = ft1 + [0,0], consume first element
+        "beq        t6, %[c1], 1f       \n"
+        "beq        t6, %[c2], 2f       \n"
+        "beq        t6, %[c3], 3f       \n"
+
+        // Computes on ft3..ft7 (5 regs)
+        "frep.o     %[c2], 1, 3, 0b001  \n"
+        "vfadd.h    ft5, ft1, ft8    \n"
+        "beq        t6, %[c4], 4f       \n"
+        "addi       t6, t6, -5          \n"
+        "frep.o     t6, 1, 4, 0b1001    \n"
+        "vfadd.h    ft3, ft1, ft3       \n"
+        SLA_VREDUCE_FT3_5_16(ft4)           // these macros need vfadd.h too, see note
+
+        "vfcpka.h.s ft3, %[f0], %[f0]   \n"    // reset ft3 = [0,0]
+        "vfcpkb.h.s ft3, %[f0], %[f0]   \n"
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+        // For <4 elements
+    "3:  vfadd.h    ft4, ft1, ft4       \n"
+    "2:  vfadd.h    ft4, ft1, ft4       \n"
+    "1:  fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "0:  mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "fsd        ft8, 0 (%[res])  \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+
+        // For 4 elements
+    "4:" SLA_VREDUCE_FT4_4_16(ft4)
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "10:"
+        :   [rptr]"+&r"(a_ptrs), [res]"+&r"(res), [rlst]"+&r"(rlst)
+        :   [c1]"r"(1), [c2]"r"(2), [c3]"r"(3), [c4]"r"(4), [c5]"r"(5),
+            [aidc]"r"(a_idcs), [bval]"r"(b_vals),
+            [f0]"f"(0.0), [fv0]"f"(0.0),
+            [rstr]"r"(res_stride << 3)
+        :   "memory", "t4", "t5", "t6",
+            "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "fs0"
+    );
+    __RT_SSSR_BLOCK_END
+}
+
+static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd_simd32(
+    double *    a_vals,
+    uint16_t *    a_idcs,
+    uint32_t *  a_ptrs,
+    uint32_t    a_rows,
+    double *    b_vals,
+    uint32_t    b_shift,
+    double *    res,
+    uint32_t    res_stride
+) {
+    const uint32_t* rlst = a_ptrs + a_rows;
+    __rt_sssr_cfg_write(__RT_SSSR_IDX_CFG(1,b_shift,0), 1, __RT_SSSR_REG_IDX_CFG);
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        // Load base row pointer
+        "lw         t4, 0(%[rptr])      \n"
+        "vfcpka.s.s ft8, %[f0], %[f0]   \n"  // ft8 = [0.0, 0.0], use as constant zero for comparisons SIMD
+        // Handle empty cases
+        "lw         t6, 0(%[rlst])      \n"
+        "beq        %[rptr], %[rlst], 10f \n"   // No rows: exit
+        "beq        t4, t6, 55f         \n"     // No nonzeroes: go through motions to write zeros without SSR setup
+        // SSR setup
+        "sub        t6, t6, t4          \n"
+        "addi       t6, t6, -1          \n"     // prestore nnz-1
+        __RT_SSSR_SCFGWI(t6, 31, __RT_SSSR_REG_BOUND_0)
+        __RT_SSSR_SCFGWI(%[bval], 1, __RT_SSSR_REG_IDX_BASE)
+        "slli       t6, t4, 1           \n"
+        "add        t6, %[aidc], t6     \n"
+        __RT_SSSR_SCFGWI(t6, 1, __RT_SSSR_REG_RPTR_INDIR)
+        // Prepare first iteration: load row end pointer, initialize ft3
+    "55: lw         t5, 4(%[rptr])      \n"
+        // Initialize vector zero accumulator
+        "vfcpka.s.s ft3, %[f0], %[f0]   \n"    // ft3 = [0.0, 0.0] packed
+        "j          11f                 \n"
+        // Row loop reentry: iterate result
+    "9:  add        %[res], %[res], %[rstr]\n"
+        // Row loop start
+    "11: addi       %[rptr], %[rptr], 4 \n"
+        "ble        t5, t4, 0f          \n"     // empty row
+        "sub        t6, t5, t4          \n"
+        "mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "vfadd.s    ft4, ft1, ft8    \n"    // ft4 = ft1 + [0,0], consume first element
+        "beq        t6, %[c1], 1f       \n"
+        "beq        t6, %[c2], 2f       \n"
+        "beq        t6, %[c3], 3f       \n"
+
+        // Computes on ft3..ft7 (5 regs)
+        "frep.o     %[c2], 1, 3, 0b001  \n"
+        "vfadd.s    ft5, ft1, ft8    \n"
+        "beq        t6, %[c4], 4f       \n"
+        "addi       t6, t6, -5          \n"
+        "frep.o     t6, 1, 4, 0b1001    \n"
+        "vfadd.s    ft3, ft1, ft3       \n"
+        SLA_VREDUCE_FT3_5(ft4)           // these macros need vfadd.s too, see note
+
+        "vfcpka.s.s ft3, %[f0], %[f0]   \n"    // reset ft3 = [0,0]
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+        // For <4 elements
+    "3:  vfadd.s    ft4, ft1, ft4       \n"
+    "2:  vfadd.s    ft4, ft1, ft4       \n"
+    "1:  fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "0:  mv         t4, t5              \n"
+        "lw         t5, 4(%[rptr])      \n"
+        "fsd        ft8, 0 (%[res])  \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+
+        // For 4 elements
+    "4:" SLA_VREDUCE_FT4_4(ft4)
+        "fsd        ft4, 0 (%[res])     \n"
+        "bne        %[rptr], %[rlst], 9b\n"
+        "j          10f                 \n"
+    "10:"
+        :   [rptr]"+&r"(a_ptrs), [res]"+&r"(res), [rlst]"+&r"(rlst)
+        :   [c1]"r"(1), [c2]"r"(2), [c3]"r"(3), [c4]"r"(4), [c5]"r"(5),
+            [aidc]"r"(a_idcs), [bval]"r"(b_vals),
+            [f0]"f"(0.0), [fv0]"f"(0.0),
+            [rstr]"r"(res_stride << 3)
+        :   "memory", "t4", "t5", "t6",
+            "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "fs0"
     );
     __RT_SSSR_BLOCK_END
 }
