@@ -1,13 +1,13 @@
-{
-    "mode":"simd_single_il_16",
+
+{   
+    "mode": "fp16x4",
     "k": "/repo/sw/kernels/sla/snn/data/k_chunks_transposed.json",
     "v": "/repo/sw/kernels/sla/snn/data/v_chunks.json",
-    "scaling_factor":0.5,
+    "scaling_factor": 0.5,
     "section": ".data",
     "chunk": 0,
     "batch": 0,
     "head": 3,
-    "col": 8,
-    "simd": 32,
-    "debug": true
+    "debug": true,
+    "debug_size": 64
 }

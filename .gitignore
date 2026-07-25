@@ -28,3 +28,7 @@ gmon.out
 /tools/
 /build/
 /snitch.egg-info/
+
+# Local developer notes (not part of upstream)
+/sw/kernels/sla/NOTES.md
+/sw/kernels/sla/snn/NOTES.md
