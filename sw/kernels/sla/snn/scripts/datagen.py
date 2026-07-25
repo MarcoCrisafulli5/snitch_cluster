@@ -12,7 +12,7 @@
 #   v_chunks: [num_chunks, B, num_heads, seq,      head_dim]  e.g. [2, 1, 8,  8, 96]
 #
 # The mode names the result layout: how many output columns share one 64-bit
-# word. It picks the b_vals element type and, on the C side, the kernel — see
+# word. It picks the b_vals element type and, on the C side, the kernel -- see
 # the SIMD_COLS ladder in src/main.c.
 #
 # Usage:
@@ -36,7 +36,6 @@ from snitch.util.sim.data_utils_SNN import (
     validate_tcdm_footprint,
 )
 
-
 # mode -> (lanes per 64-bit word, numpy dtype, C type) for b_vals and results
 MODES = {
     'fp64':   (1, np.float64, 'double'),
@@ -44,10 +43,6 @@ MODES = {
     'fp16x4': (4, np.float16, '__fp16'),
 }
 
-
-# ---------------------------------------------------------------------------
-# Tensor loading
-# ---------------------------------------------------------------------------
 
 def load_tensor(path: str) -> np.ndarray:
     with open(path) as f:
@@ -68,24 +63,18 @@ def load_tensor(path: str) -> np.ndarray:
     return data
 
 
-# ---------------------------------------------------------------------------
-# CSR conversion
-#
-# NO sentinel prepended — a_ptrs is standard scipy indptr of length rows+1:
+# NO sentinel prepended -- a_ptrs is standard scipy indptr of length rows+1:
 #   a_ptrs[0] = 0  (start of row 0)
 #   a_ptrs[rows] = nnz
-#
-# main.c calls fs_spmv_slice(..., a_ptrs+1, ...) which skips index 0,
-# so the kernel sees [end_row0, end_row1, ...] as expected by cluster_spmv.h.
-# ---------------------------------------------------------------------------
-
+# main.c calls fs_spmv_slice(..., a_ptrs+1, ...) which skips index 0, so the
+# kernel sees [end_row0, end_row1, ...] as expected by cluster_spmv.h.
 def to_csr(matrix: np.ndarray):
     """Convert a 2D numpy array to CSR arrays matching data_utils_SNN conventions.
 
     Returns:
-        a_vals : np.ndarray float64  — non-zero values
-        a_idcs : np.ndarray uint16   — column indices  (uint16 as in data_utils_SNN)
-        a_ptrs : np.ndarray uint32   — row pointers, length rows+1, no sentinel
+        a_vals : np.ndarray float64  -- non-zero values
+        a_idcs : np.ndarray uint16   -- column indices  (uint16 as in data_utils_SNN)
+        a_ptrs : np.ndarray uint32   -- row pointers, length rows+1, no sentinel
         nrows  : int
         ncols  : int
     """
@@ -111,10 +100,6 @@ def compute_golden(k_t: np.ndarray, v_col: np.ndarray, scaling_factor: float) ->
     return (k_t @ v_col) * scaling_factor
 
 
-# ---------------------------------------------------------------------------
-# SNN attention DataGen subclass
-# ---------------------------------------------------------------------------
-
 class SNNAttentionDataGen(DataGen):
 
     def parser(self):
@@ -129,7 +114,7 @@ class SNNAttentionDataGen(DataGen):
         p.add_argument('--mode', choices=list(MODES),
                        help='result layout: lanes packed per 64-bit word')
         p.add_argument('--section', type=str, help='Memory section for arrays (e.g. ".l1")')
-        # Slice selectors. Default None, not 0 — 0 is a valid slice index and
+        # Slice selectors. Default None, not 0 -- 0 is a valid slice index and
         # must not shadow the config value.
         p.add_argument('--chunk', type=int)
         p.add_argument('--batch', type=int)

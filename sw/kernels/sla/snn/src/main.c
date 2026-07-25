@@ -6,22 +6,13 @@
 //
 // K_T is a spiking matrix held in CSR form (a_vals / a_idcs / a_ptrs). Its
 // values are all 1.0, so the inner product degenerates to a plain sum of the
-// selected V rows -- which is why the kernels below are fadd-only and carry no
-// fmadd.
+// selected V rows, hence the fadd-only kernels and no fmadd.
 //
 // One 64-bit FP register holds SIMD_COLS output columns, so a single pass over
-// a CSR row produces SIMD_COLS results at once:
-//
-//   SIMD_COLS | lane type | kernel                            | mode in params.json
-//   ----------+-----------+-----------------------------------+--------------------
-//   1         | double    | __sla_..._fadd                    | "single"
-//   2         | float     | __sla_..._fadd_simd32             | "simd_single_il"
-//   4         | __fp16    | __sla_..._fadd_simd16             | "simd_single_il_16"
-//
-// SIMD_COLS is defined by data.h, i.e. it is chosen by scripts/datagen.py from
-// data/params.json. Everything in this file derives from it, so the binary can
-// never disagree with the data it was built against. Do not hand-pick the
-// kernel here -- change "mode" in params.json and rebuild.
+// a CSR row produces SIMD_COLS results at once. SIMD_COLS comes from data.h,
+// i.e. from "mode" in data/params.json, and everything here derives from it so
+// the binary cannot disagree with the data it was built against. Don't pick a
+// kernel by hand below, change the mode and rebuild.
 
 #include <math.h>
 #include "snrt.h"
@@ -31,10 +22,7 @@
 #include "dma.h"
 #include "data.h"
 
-// ---------------------------------------------------------------------------
-// Mode selection -- derived from data.h
-// ---------------------------------------------------------------------------
-
+// Mode selection, derived from data.h
 #ifndef SIMD_COLS
 #define SIMD_COLS 1     // "single" mode emits no SIMD_COLS define
 #endif
@@ -72,10 +60,6 @@ static_assert(GOLD_LEN == A_ROWS * SIMD_COLS,
 // Core that fetches operands and stores results; the rest are workers.
 #define FS_CORE 8
 
-// ---------------------------------------------------------------------------
-// Buffers
-// ---------------------------------------------------------------------------
-
 // Raw kernel output: one 64-bit word per row, reinterpreted as lane_t on verify.
 double __attribute__((section(".data"))) res_vals[A_ROWS];
 
@@ -94,14 +78,12 @@ tcdm_t __tcdm __attribute__((section(".tcdm")));
 
 static_assert(sizeof(tcdm_t) <= 128 * 1024, "TCDM overflow (128 kB per cluster)");
 
-// ---------------------------------------------------------------------------
-// Cluster roles
-// ---------------------------------------------------------------------------
-
+// Main function for workers
 static void __attribute__ ((noinline)) worker_main(uint32_t coreid, uint32_t num_cores) {
     worker_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, __tcdm.vec, NULL, 0);
 }
 
+// Main function for FS core
 static void __attribute__ ((noinline)) fs_main(uint32_t coreid, uint32_t num_cores) {
     snrt_dma_start_1d(__tcdm.vec, b_vals, sizeof(b_vals), 0);
     // a_ptrs+1: datagen emits scipy's indptr (no leading sentinel) but the
@@ -109,24 +91,17 @@ static void __attribute__ ((noinline)) fs_main(uint32_t coreid, uint32_t num_cor
     fs_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, 0, A_ROWS, a_ptrs+1, a_idcs, a_vals, res_vals);
 }
 
-// ---------------------------------------------------------------------------
-// Verification
-// ---------------------------------------------------------------------------
-
 #define VERIFY_TOL 0.01
 
-// Dump every lane. One printf per element on every core -- slow, off by default.
+// One printf per element on every core, slow, so off by default
 #ifndef VERIFY_VERBOSE
 #define VERIFY_VERBOSE 0
 #endif
 
-// Compare packed result words against golden_res lane by lane.
-//
-// Both buffers are flat arrays of A_ROWS*SIMD_COLS elements in row-major order
-// (row r, lane l -> index r*SIMD_COLS + l), so one loop covers every mode.
-// golden_res is read through its own declared type from data.h -- indexing it
-// promotes to double by itself, which is why it is used directly instead of
-// being passed in as a parameter that would force one fixed type.
+// Compare packed result words against golden_res lane by lane. Both buffers are
+// flat A_ROWS*SIMD_COLS arrays in row-major order (row r, lane l -> index
+// r*SIMD_COLS + l), so one loop covers every mode. golden_res is taken straight
+// from data.h rather than passed in, which would force one fixed element type.
 static inline void verify_dd(
     uint32_t const coreid,
     uint32_t const num_cores,
@@ -155,8 +130,6 @@ static inline void verify_dd(
     __atomic_fetch_add(err_cnt_amo, -corr_cnt, __ATOMIC_RELAXED);
     snrt_cluster_hw_barrier();
 }
-
-// ---------------------------------------------------------------------------
 
 int main() {
     uint32_t coreid = snrt_cluster_core_idx();
