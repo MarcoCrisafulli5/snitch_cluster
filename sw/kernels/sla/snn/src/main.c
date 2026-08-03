@@ -40,7 +40,7 @@
     #define MODE_NAME "simd 4x fp16"
     typedef __fp16 lane_t;
 #else
-    #error "SIMD_COLS must be 1, 2 or 4 -- check mode/simd in data/params.json"
+    #error "SIMD_COLS must be 1, 2 or 4 - check mode/simd in data/params.json"
 #endif
 
 // The kernel packs its accumulators into one 64-bit word per row and stores it
@@ -57,14 +57,13 @@ static_assert(GOLD_LEN == A_ROWS * SIMD_COLS,
 
 #include "cluster_spmv.h"
 
-// Core that fetches operands and stores results; the rest are workers.
+// DMA CORE. Core that fetches operands and stores results; the rest are workers.
 #define FS_CORE 8
 
 // Raw kernel output: one 64-bit word per row, reinterpreted as lane_t on verify.
 double __attribute__((section(".data"))) res_vals[A_ROWS];
 
-// V is DMA'd verbatim into `vec`, so size it from b_vals rather than a magic
-// constant -- b_vals is fp64/fp32/fp16 depending on mode, and this keeps the
+// b_vals is fp64/fp32/fp16 depending on mode, and this keeps the
 // buffer and the transfer in lockstep automatically.
 #define VEC_WORDS ((sizeof(b_vals) + sizeof(double) - 1) / sizeof(double))
 
@@ -86,8 +85,7 @@ static void __attribute__ ((noinline)) worker_main(uint32_t coreid, uint32_t num
 // Main function for FS core
 static void __attribute__ ((noinline)) fs_main(uint32_t coreid, uint32_t num_cores) {
     snrt_dma_start_1d(__tcdm.vec, b_vals, sizeof(b_vals), 0);
-    // a_ptrs+1: datagen emits scipy's indptr (no leading sentinel) but the
-    // pipeline indexes row *end* pointers.
+    // a_ptrs+1: csr row pointers are 1-based, so skip the first element which is always 0
     fs_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, 0, A_ROWS, a_ptrs+1, a_idcs, a_vals, res_vals);
 }
 
@@ -99,9 +97,7 @@ static void __attribute__ ((noinline)) fs_main(uint32_t coreid, uint32_t num_cor
 #endif
 
 // Compare packed result words against golden_res lane by lane. Both buffers are
-// flat A_ROWS*SIMD_COLS arrays in row-major order (row r, lane l -> index
-// r*SIMD_COLS + l), so one loop covers every mode. golden_res is taken straight
-// from data.h rather than passed in, which would force one fixed element type.
+// flat A_ROWS*SIMD_COLS arrays in row-major order (row r, lane l -> index - r*SIMD_COLS + l). golden_res is taken straight from data.h
 static inline void verify_dd(
     uint32_t const coreid,
     uint32_t const num_cores,
