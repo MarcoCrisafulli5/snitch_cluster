@@ -1,0 +1,24 @@
+{
+    // Real STAtten shapes, except num_heads: the full h=8 with head_dim=96 is
+    // 12288 doubles, and source + destination would be 192 kB against 128 kB of
+    // TCDM. head_dim, n_tokens, chunk_size and num_chunks are the real values,
+    // and they are the ones the merge behaviour depends on.
+    "num_chunks": 2,
+    "chunk_size": 2,
+    "batch": 1,
+    "num_heads": 2,
+    "n_tokens": 4,
+    "head_dim": 96,
+
+    // Lanes per 64-bit word for the b_vals interleave: 4 x __fp16, matching
+    // sla/snn's fp16x4 mode.
+    "lanes": 1,
+
+    // K is spiking; 2.84% is the density measured on the real dumps.
+    "density": 0.03,
+
+    "num_workers": 8,
+    "seed": 0,
+
+    "section": ".data"
+}

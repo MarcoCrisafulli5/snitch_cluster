@@ -7,6 +7,6 @@
     "chunk": 0,
     "batch": 0,
     "head": 3,
-    "debug": true,
+    "debug": false,
     "debug_size": 128
 }
