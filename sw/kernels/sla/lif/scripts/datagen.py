@@ -13,6 +13,47 @@
 #
 # Usage:
 #   datagen.py -c data/params.json --section=".data" build/data.h
+#
+# ---------------------------------------------------------------------------
+#  The knobs in data/params.json, which carries no comments of its own
+# ---------------------------------------------------------------------------
+#   kernel        which kernel main.c binds to KTYPE. "simd" (4 interleaved
+#                 chains, any mode), "scalar" (1 chain, fp64 only) or
+#                 "plain_c" (the C reference, any mode). Validated against
+#                 `mode` and `unroll` by the KERNELS table below and emitted as
+#                 LIF_KERNEL -- there is no -D flag for this, on purpose:
+#                 data.h depends on params.json so `make` always rebuilds,
+#                 where it does not track *_DEFS (notes/build-run-measure.md).
+#   mode          result layout: how many lanes share one 64-bit word.
+#                 fp64 = 1x double, fp32x2 = 2x float, fp16x4 = 4x __fp16.
+#   timesteps     LIF steps. neurons is N*D flattened: one independent state
+#   neurons       per neuron. The STAtten default slice is N=4 x D=96 = 384;
+#                 128 is the smallest size that still tiles the default work
+#                 split (neurons/lanes must be a multiple of
+#                 num_workers*unroll = 32), which keeps RTL simulation short.
+#   tau           LIF hyperparameters, SpikingJelly LIFNode semantics:
+#   v_threshold     decay_input=true :  H[t] = V[t-1] + (X[t] - V[t-1])/tau
+#   v_reset         decay_input=false:  H[t] = V[t-1] - V[t-1]/tau + X[t]
+#   decay_input     S[t] = (H[t] >= v_threshold)     <-- note >=, not >
+#                   V[t] = H[t]*(1 - S[t])           (hard reset)
+#                 Both charge variants collapse to H = V*k1 + X*k2 on the
+#                 kernel side, so datagen emits K1/K2 and the assembly never
+#                 branches on decay_input. Only v_reset = 0.0 is implemented.
+#   num_workers   work split; `unroll` independent membrane chains are kept in
+#   unroll        flight to hide the FPU latency of the 8-instruction body.
+#                 Must satisfy neurons/lanes % (num_workers*unroll) == 0.
+#   stimulus      synthetic, standing in for Q(K^T V)*alpha until that exists.
+#   input_max       "random" - every neuron uniform random.
+#   input_scale     "edge"   - the leading neurons are the deterministic edge
+#   seed                       battery below (exact threshold, +-1 ULP, hard
+#                              reset, fused MAC, saturation, denormals); the
+#                              rest stay random, so it is strictly more
+#                              coverage at the same shape and work split.
+#                 report_edge_cases() re-derives each case from the golden and
+#                 fails the build if one contradicts the documented semantics.
+#   section       dead knob. datagen.mk always passes --section="0 0SECTION)"
+#                 and SECTION defaults to empty, and the CLI override wins over
+#                 the config, so this never reaches the emitted arrays.
 
 import argparse
 import json5
@@ -32,6 +73,31 @@ MODES = {
     'fp32x2': (2, np.float32, 'float'),
     'fp16x4': (4, np.float16, '__fp16'),
 }
+
+# (kernel, mode) -> (data.h enum name, required unroll or None for "any").
+#
+# This is the KTYPE table: main.c binds one kernel from the LIF_KERNEL value
+# emitted below, and has no other conditional in it (CLAUDE.md). Adding a
+# kernel means adding a row here, an enum value, and one arm in main.c.
+KERNELS = {
+    ('plain_c', 'fp64'):   ('LIF_KERNEL_PLAIN_C', None),
+    ('plain_c', 'fp32x2'): ('LIF_KERNEL_PLAIN_C', None),
+    ('plain_c', 'fp16x4'): ('LIF_KERNEL_PLAIN_C', None),
+    ('scalar',  'fp64'):   ('LIF_KERNEL_SCALAR',  1),
+    ('simd',    'fp64'):   ('LIF_KERNEL_FP64',    4),
+    ('simd',    'fp32x2'): ('LIF_KERNEL_FP32X2',  4),
+    ('simd',    'fp16x4'): ('LIF_KERNEL_FP16X4',  4),
+}
+
+# The numeric values main.c compares against. Order is arbitrary but must match
+# nothing else -- the names are the interface.
+KERNEL_IDS = [
+    'LIF_KERNEL_PLAIN_C',
+    'LIF_KERNEL_SCALAR',
+    'LIF_KERNEL_FP64',
+    'LIF_KERNEL_FP32X2',
+    'LIF_KERNEL_FP16X4',
+]
 
 
 def lif_step(V, X, k1, k2, vth, dt):
@@ -230,6 +296,8 @@ class LIFDataGen(DataGen):
                        help='JSON5 config file (mode, tau, v_threshold, ...)')
         p.add_argument('--mode', choices=list(MODES),
                        help='result layout: lanes packed per 64-bit word')
+        p.add_argument('--kernel', choices=sorted({k for k, _ in KERNELS}),
+                       help='which kernel main.c binds to KTYPE')
         p.add_argument('--section', type=str, help='Memory section for arrays (e.g. ".l1")')
         p.add_argument('--timesteps', type=int)
         p.add_argument('--neurons', type=int)
@@ -241,6 +309,18 @@ class LIFDataGen(DataGen):
         if mode not in MODES:
             raise ValueError(f"unknown mode '{mode}', pick one of {list(MODES)}")
         lanes, dt, ctype = MODES[mode]
+
+        # -- which kernel ---------------------------------------------------
+        # The variant lives in params.json, not in a -D flag, so data.h and the
+        # binary cannot disagree and `make` always rebuilds on a change
+        # (CLAUDE.md, "one KTYPE binding").
+        kernel = p.get('kernel', 'simd')
+        if (kernel, mode) not in KERNELS:
+            valid = sorted({k for k, _ in KERNELS})
+            raise ValueError(
+                f"kernel={kernel!r} with mode={mode!r} is not a kernel that "
+                f"exists; kernels are {valid} and 'scalar' is fp64 only")
+        kernel_id, need_unroll = KERNELS[(kernel, mode)]
 
         T       = int(p['timesteps'])
         neurons = int(p['neurons'])
@@ -259,6 +339,11 @@ class LIFDataGen(DataGen):
         if neurons % lanes:
             raise ValueError(f"neurons={neurons} must be divisible by lanes={lanes}")
         words = neurons // lanes
+        if need_unroll is not None and unroll != need_unroll:
+            raise ValueError(
+                f"kernel={kernel!r} implements exactly {need_unroll} chain(s), "
+                f"so unroll must be {need_unroll}, not {unroll}")
+
         tile = workers * unroll
         if words % tile:
             raise ValueError(
@@ -327,6 +412,7 @@ class LIFDataGen(DataGen):
         h += f"#define TIMESTEPS      {T}\n"
         h += f"#define NEURONS        {neurons}\n"
         h += f"#define SIMD_COLS      {lanes}\n"
+        h += f"#define LANE_T         {ctype}\n"
         h += f"#define WORDS          {words}\n"
         h += f"#define NUM_WORKERS    {workers}\n"
         h += f"#define UNROLL         {unroll}\n"
@@ -335,6 +421,16 @@ class LIFDataGen(DataGen):
         h += f"#define LIF_VTH        {vth:.17g}\n"
         h += f"#define TOTAL          {T * neurons}\n"
         h += f"#define RES_WORDS      {T * words}\n\n"
+
+        # The KTYPE enum. Every value is emitted, not just the chosen one, so
+        # main.c's selection block can name them all and its #else can fail on
+        # anything unhandled.
+        h += "// Kernel selection: `kernel` x `mode` in params.json. main.c binds\n"
+        h += "// exactly one of these to KTYPE and has no other conditional.\n"
+        for i, name in enumerate(KERNEL_IDS):
+            h += f"#define {name:<22s} {i}\n"
+        h += f"#define LIF_KERNEL             {kernel_id}\n"
+        h += f"#define LIF_KERNEL_UNROLL      {unroll if need_unroll is None else need_unroll}\n\n"
         h += f"// x_vals / golden_spikes: [{T} timesteps][{neurons} neurons], row-major\n\n"
 
         h += format_array_definition(ctype, 'x_vals', X.flatten(),
@@ -347,7 +443,7 @@ class LIFDataGen(DataGen):
         args = self.parser().parse_args()
         with args.cfg.open() as f:
             param = json5.loads(f.read())
-        for key in ('mode', 'section', 'timesteps', 'neurons'):
+        for key in ('kernel', 'mode', 'section', 'timesteps', 'neurons'):
             if getattr(args, key) is not None:
                 param[key] = getattr(args, key)
         with open(args.output, 'w') as f:

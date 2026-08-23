@@ -4,11 +4,10 @@ SRC_DIR          := $(SN_ROOT)/sw/kernels/sla/$(APP)/src
 SRCS             := $(SN_ROOT)/sw/kernels/sla/$(APP)/src/main.c
 $(APP)_INCDIRS   := $(SN_ROOT)/sw/kernels/sla/$(APP)/data
 
-# Kernel variant selection, e.g. `make lif LIF_DEFS=-DLIF_PLAIN_C=1` to build
-# the plain-C reference in main.c instead of the assembly kernel. Mirrors the
-# hook in lif_csr/app.mk.
-LIF_DEFS         ?=
-$(APP)_RISCV_CFLAGS += $(LIF_DEFS)
+# No variant knob here: `kernel` and `mode` in data/params.json select the
+# kernel and datagen.py emits LIF_KERNEL for main.c to bind KTYPE from
+# (CLAUDE.md). data.h depends on params.json, so a variant change always
+# rebuilds -- unlike a *_DEFS flag, which make does not track.
 
 # Data generation BEFORE compilation setup
 include $(SN_ROOT)/sw/kernels/datagen.mk

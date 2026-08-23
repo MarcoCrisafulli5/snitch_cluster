@@ -1,55 +1,22 @@
 {
-    // Result layout: how many lanes share one 64-bit word.
-    // fp64 = 1x double, fp32x2 = 2x float, fp16x4 = 4x __fp16.
-    // This also picks the kernel in lif.h: fp64 selects the simple scalar
-    // frep kernel (requires unroll=1), anything else the SIMD kernel
-    // (requires unroll=4). main.c static_asserts the pairing.
+    "kernel": "simd",
     "mode": "fp16x4",
 
-    // Problem size. `neurons` is N*D flattened: one independent LIF state per
-    // neuron, evolving over `timesteps`. The STAtten default slice is
-    // N=4 tokens x D=96 channels = 384.
-    // 128 neurons is the smallest size that still tiles the default work split
-    // (neurons/lanes must be a multiple of num_workers*unroll = 32), which
-    // keeps RTL simulation short. Raise to 384 for the real STAtten slice.
     "timesteps": 4,
     "neurons": 128,
 
-    // LIF hyperparameters (SpikingJelly LIFNode semantics, which is what the
-    // STAtten reference implementation uses):
-    //   decay_input=true :  H[t] = V[t-1] + (X[t] - (V[t-1] - v_reset)) / tau
-    //   decay_input=false:  H[t] = V[t-1] - (V[t-1] - v_reset) / tau + X[t]
-    //   S[t] = (H[t] >= v_threshold)          <-- note >=, not >
-    //   V[t] = H[t]*(1 - S[t]) + v_reset*S[t] (hard reset)
-    // Both charge variants collapse to H = V*k1 + X*k2 on the kernel side, so
-    // datagen emits K1/K2 and the assembly never branches on decay_input.
     "tau": 2.0,
     "v_threshold": 0.5,
     "v_reset": 0.0,
     "decay_input": true,
 
-    // Work split. Must satisfy  neurons/lanes  %  (num_workers*unroll) == 0;
-    // `unroll` independent membrane chains are kept in flight to hide the FPU
-    // latency of the 8-instruction LIF body. datagen validates this.
     "num_workers": 8,
     "unroll": 4,
 
-    // Synthetic stimulus, standing in for Q(K^T V)*alpha until that stage
-    // exists: uniform integers in [0, input_max] scaled by input_scale.
-    //   "random" - every neuron uniform random.
-    //   "edge"   - the leading neurons are the deterministic edge-case battery
-    //              in datagen.py (exact threshold, +-1 ULP, hard reset, fused
-    //              MAC, saturation, denormals); the rest stay random, so this
-    //              is strictly more coverage at the same shape and work split.
-    // datagen re-derives each case's intent from the golden and fails the build
-    // if one contradicts the documented semantics.
     "stimulus": "edge",
     "input_max": 4,
     "input_scale": 0.5,
     "seed": 0,
 
-    // NOTE: dead knob. datagen.mk always passes --section="$(SECTION)" and
-    // SECTION defaults to empty, and the CLI override wins over the config, so
-    // this value never reaches the emitted arrays. Left for documentation.
     "section": ".data"
 }
