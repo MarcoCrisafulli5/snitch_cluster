@@ -1,0 +1,8 @@
+{
+    "n_tokens": 16,
+    "head_dim": 16,
+    "density": 0.25,
+    "num_workers": 8,
+    "seed": 654,
+    "section": ".data"
+}
