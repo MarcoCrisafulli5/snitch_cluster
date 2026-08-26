@@ -3,10 +3,9 @@
 # Licensed under the Apache License, Version 2.0, see LICENSE for details.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Out-of-simulation check of the K -> K^T -> CSR -> K^T @ V pipeline, and the
-# only place its cycle counts are reported. main.c already verifies in-binary
-# and returns the error count, so the checks here are belt-and-braces; the
-# useful part is the per-stage cycles.
+# Out-of-simulation check of the LIF -> K^T CSR -> K^T V pipeline, and the only
+# place its per-stage cycles are reported. main.c already verifies in-binary and
+# returns the error count, so the checks here are belt-and-braces.
 #
 #   uv run --project /repo sw/kernels/sla/snn_merge/scripts/verify.py \
 #       snitch_cluster.vlt sw/kernels/sla/snn_merge/build/snn_merge.elf
@@ -22,11 +21,12 @@ from snitch.util.sim.verif_utils import Verifier
 
 class SnnMergeVerifier(Verifier):
 
-    OUTPUT_UIDS = ['res_kt', 'res_a_vals', 'res_a_idcs', 'res_a_ptrs', 'res_out',
-                   'res_nnz', 'res_nnz_fused', 'res_nnz_c',
-                   'cycle_transpose', 'cycle_transpose_c',
-                   'cycle_csr', 'cycle_csr_fused', 'cycle_csr_c',
-                   'cycle_spmm', 'cycle_spmm_max', 'cycle_spmm_c', 'busy_spmm']
+    OUTPUT_UIDS = ['res_k', 'res_v', 'res_a_vals', 'res_a_idcs', 'res_a_ptrs',
+                   'res_out', 'res_nnz',
+                   'res_vpacked',
+                   'cycle_lif', 'cycle_lif_max', 'cycle_csr',
+                   'cycle_pack', 'cycle_pack_max',
+                   'cycle_spmm', 'cycle_spmm_max', 'busy_lif', 'busy_spmm']
 
     # from_buffer() knows only uint32_t/float/double/__fp16 and silently returns
     # None for anything else, so uint16 arrays go through numpy directly.
@@ -40,15 +40,19 @@ class SnnMergeVerifier(Verifier):
     def u32(self, uid):
         return int(self.get_output_from_symbol(uid, 'uint32_t')[0])
 
+    # res_out holds packed lanes, so compare the raw bytes rather than asking
+    # from_buffer() for a dtype it may not know.
     def get_actual_results(self):
-        return self.get_output_from_symbol('res_out', 'double')
+        return np.frombuffer(self.raw_outputs['res_out'], np.uint8)
 
     def get_expected_results(self):
-        return self.get_input_from_symbol('golden_res', 'double')
+        elf = Elf(self.args.symbols_bin or self.args.snitch_bin)
+        want = np.frombuffer(elf.get_raw_symbol_contents('golden_res_packed'), np.uint8)
+        return want[:len(self.get_actual_results())]
 
     def check_results(self, *args):
-        # A transpose and a compaction are pure moves; the product is a sum of
-        # 0/1 values, exact in fp64. Equality is the only defensible comparison.
+        # The LIF's stimulus is dyadic so its arithmetic is exact, spikes are
+        # exactly 0.0 or 1.0, and the product sums them. Equality throughout.
         retcode = super().check_results(*args, atol=0)
 
         def cmp(name, got, want):
@@ -57,9 +61,10 @@ class SnnMergeVerifier(Verifier):
                 print(f"FAIL: {name} differs")
                 retcode = 1
 
-        cmp('res_kt',
-            self.get_output_from_symbol('res_kt', 'double'),
-            self.get_input_from_symbol('golden_kt', 'double'))
+        k = self.get_output_from_symbol('res_k', 'double')
+        v = self.get_output_from_symbol('res_v', 'double')
+        cmp('res_k (LIF spikes)', k, self.get_input_from_symbol('golden_k', 'double'))
+        cmp('res_v (LIF spikes)', v, self.get_input_from_symbol('golden_v', 'double'))
 
         nnz = self.u32('res_nnz')
         g_vals = self.get_input_from_symbol('golden_a_vals', 'double')
@@ -68,50 +73,35 @@ class SnnMergeVerifier(Verifier):
         cmp('res_a_ptrs',
             self.get_output_from_symbol('res_a_ptrs', 'uint32_t'),
             self.get_input_from_symbol('golden_a_ptrs', 'uint32_t'))
-        # res_nnz_c is 0 when the binary was built with -DSM_PLAIN_C=0, which is
-        # how the real head_dim = 96 shape fits in TCDM. Absent, not wrong.
-        plain_c = self.u32('res_nnz_c') != 0
-        uids = ('res_nnz', 'res_nnz_fused') + (('res_nnz_c',) if plain_c else ())
-        for uid in uids:
-            if self.u32(uid) != len(g_vals):
-                print(f"FAIL: {uid} = {self.u32(uid)}, expected {len(g_vals)}")
-                retcode = 1
+        if nnz != len(g_vals):
+            print(f"FAIL: res_nnz = {nnz}, expected {len(g_vals)}")
+            retcode = 1
 
         ptrs = self.get_output_from_symbol('res_a_ptrs', 'uint32_t')
         rowlen = np.diff(ptrs)
+        lif, csr = self.u32('cycle_lif_max'), self.u32('cycle_csr')
+        pack, spmm = self.u32('cycle_pack_max'), self.u32('cycle_spmm_max')
+        total = lif + csr + pack + spmm
 
         print()
-        print(f"CSR: nnz = {nnz}, rows {len(rowlen)}, "
+        print(f"LIF:  spike rate k {np.count_nonzero(k) / k.size:.4f}, "
+              f"v {np.count_nonzero(v) / v.size:.4f}")
+        print(f"CSR:  nnz = {nnz}, rows {len(rowlen)}, "
               f"row nonzeros min {rowlen.min()} max {rowlen.max()} "
               f"mean {rowlen.mean():.2f}, {(rowlen == 0).sum()} empty")
         print()
-        # Same core count and same rows on both sides of every row, so the
-        # ratio is what the streams bought and nothing else.
-        if not plain_c:
-            print("built with -DSM_PLAIN_C=0: no plain-C baseline in this binary")
-        print(f"{'stage':30s} {'streamed':>9s} {'plain C':>9s} {'speedup':>8s}")
-        for label, ssr, ref in (
-            ('B  transpose (1 core)',        'cycle_transpose', 'cycle_transpose_c'),
-            ('C  dense->CSR (1 core)',       'cycle_csr',       'cycle_csr_c'),
-            ('D  K^T @ V, slowest worker',   'cycle_spmm_max',  'cycle_spmm_c'),
+        print(f"{'stage':34s} {'cycles':>8s} {'% total':>8s}")
+        for label, c, extra in (
+            ('0a+0b  LIF x2, slowest worker', lif,  f"{self.u32('busy_lif')} workers"),
+            ('1      K^T -> CSR, 1 core',     csr,  'single-core, fp64 (K cannot pack)'),
+            ('1b     lane-pack V',            pack, 'slowest worker'),
+            ('2      K^T @ V, slowest worker', spmm, f"{self.u32('busy_spmm')} workers"),
         ):
-            a, b = self.u32(ssr), self.u32(ref)
-            if b:
-                print(f"{label:30s} {a:9d} {b:9d} {(b / a if a else 0):7.2f}x")
-            else:
-                print(f"{label:30s} {a:9d} {'n/a':>9s} {'n/a':>8s}")
-        print(f"{'D  K^T @ V, worker 0':30s} {self.u32('cycle_spmm'):9d} "
-              f"{'':9s} {'':8s} ({self.u32('busy_spmm')} workers busy over "
-              f"{len(rowlen)} CSR rows)")
+            print(f"{label:34s} {c:8d} {100.0 * c / total:7.1f}%   {extra}")
+        print(f"{'total (sum of stage maxima)':34s} {total:8d}")
         print()
-        # The transpose exists only to give the compaction a contiguous source.
-        # Folding it into the compaction's read strides removes the whole of
-        # stage B, so this pair is what that fusion is worth.
-        mat = self.u32('cycle_transpose') + self.u32('cycle_csr')
-        fused = self.u32('cycle_csr_fused')
-        print(f"B+C materialised: {mat} cycles   "
-              f"C with the transpose fused into its strides: {fused} cycles "
-              f"({(mat / fused if fused else 0):.2f}x)")
+        print("Data movement: 2 DMA in (x_k, x_v), 1 DMA out. The LIF -> K join")
+        print("is a reinterpretation of the same buffer, so it moves nothing.")
         return retcode
 
 

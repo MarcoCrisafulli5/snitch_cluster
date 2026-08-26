@@ -1,0 +1,19 @@
+{
+    "kernel": "simd",
+    "mode": "fp16x4",
+
+    "channels": 768,
+    "sites": 16,
+
+    "eps": 1e-5,
+    "conv_bias": true,
+
+    "num_workers": 8,
+    "unroll": 4,
+
+    "stimulus": "edge",
+    "seed": 0,
+    "input_scale": 1.0,
+
+    "section": ".data"
+}

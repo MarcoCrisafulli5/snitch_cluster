@@ -1,8 +1,17 @@
 {
-    "n_tokens": 16,
-    "head_dim": 16,
-    "density": 0.25,
+    "timesteps": 2,
+    "n_tokens": 4,
+    "head_dim": 96,
+    "plain_c": false,
+    "out_mode": "fp16x4",
+    "tau": 2.0,
+    "v_threshold": 0.5,
+    "v_reset": 0.0,
+    "decay_input": true,
+    "input_max": 4,
+    "input_scale": 0.5,
     "num_workers": 8,
+    "unroll": 4,
     "seed": 654,
     "section": ".data"
 }

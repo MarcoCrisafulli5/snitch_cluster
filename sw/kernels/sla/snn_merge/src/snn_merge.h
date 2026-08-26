@@ -38,55 +38,6 @@
 // of them needs to be issued in chunks the way a long copy does.
 
 // ---------------------------------------------------------------------------
-//  Step B -- dense transpose
-// ---------------------------------------------------------------------------
-// dst[c][r] = src[r][c], for src [rows, cols] row-major.
-//
-// The dnn/transpose idiom on the __rt_sssr_* API: two address generators that
-// *are* the permutation, and one instruction per 64-bit word between them. The
-// read stream walks a column (dim 0, the fast axis, stride cols) and then steps
-// one element sideways (dim 1, stride 1); the write stream is a plain linear
-// run. The 2D helper turns those into the delta encoding the hardware wants,
-// including the negative wrap at the end of each column.
-static inline void sm_transpose(
-    const double * const src,
-    double * const       dst,
-    uint32_t const       rows,
-    uint32_t const       cols
-) {
-    if (!rows || !cols) return;         // bound 0 arms 0xFFFFFFFF and hangs
-
-    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
-    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
-    __rt_sssr_bound_stride_2d(0, rows, cols * sizeof(double),
-                                 cols, sizeof(double));
-    __rt_sssr_cfg_write_ptr((void *)src, 0, __RT_SSSR_REG_RPTR_1);
-    __rt_sssr_bound_stride_1d(1, rows * cols, sizeof(double));
-    __rt_sssr_cfg_write_ptr(dst, 1, __RT_SSSR_REG_WPTR_0);
-
-    __RT_SSSR_BLOCK_BEGIN
-    asm volatile (
-        "frep.o  %[nm1], 1, 0, 0 \n"
-        "fsgnj.d ft1, ft0, ft0   \n"    // read stream -> write stream
-        :: [nm1]"r"(rows * cols - 1) : "memory"
-    );
-    __rt_sssr_wait_done(1);             // drain before the SSRs go away
-    __RT_SSSR_BLOCK_END
-}
-
-// Plain-C reference, and the number the streamed version is quoted against.
-static inline void sm_transpose_c(
-    const double * const src,
-    double * const       dst,
-    uint32_t const       rows,
-    uint32_t const       cols
-) {
-    for (uint32_t c = 0; c < cols; ++c)
-        for (uint32_t r = 0; r < rows; ++r)
-            dst[c * rows + r] = src[r * cols + c];
-}
-
-// ---------------------------------------------------------------------------
 //  Step C -- dense -> CSR
 // ---------------------------------------------------------------------------
 // Emits the a_vals / a_idcs / a_ptrs triple sla/snn and sla/csrmv already read:
@@ -176,111 +127,334 @@ static inline uint32_t sm_to_csr_c(
     return nnz;
 }
 
+
+// ===========================================================================
+//  Lane packing, and the packed product
+// ===========================================================================
+// Why only V and the result are packed, and K is not.
+//
+// K is [seq][hd] with hd innermost, so a packed word holds LANES adjacent
+// *channels* -- and K^T's rows are channels. Transposing therefore moves the
+// lane axis from innermost to outermost, which is a class-C repack
+// (notes/shape-ops.md): not a stride change, so sm_to_csr cannot read K^T out
+// of packed K the way it reads it out of fp64 K. K and stage 1 stay fp64.
+//
+// V and the result have no such problem. The product accumulates *whole rows*
+// of V into whole rows of res --
+//
+//     res[r][:] += V[a_idcs[k]][:]
+//
+// -- and a row is a row whatever is packed inside it, so the same three streams
+// carry LANES times as many elements per word. That is where the arithmetic is:
+// stage 2 was 49% of the pipeline, and res goes from hd*hd doubles (73.7 kB at
+// hd = 96) to a quarter of that in fp16x4, which is what buys the headroom for
+// bigger shapes.
+//
+// The packed kernels are **fadd-only**. K^T comes from a LIF, so every nonzero
+// is exactly 1.0 and the multiply is the identity -- the same reasoning that
+// makes sla/snn's inner kernels fadd-only and leaves its a_vals unread.
+// datagen.py asserts the values really are all 1.0. The fp64 kernel above keeps
+// its fmadd and stays general; the asymmetry is deliberate and this is the note
+// that says so.
+
 // ---------------------------------------------------------------------------
-//  Step D -- CSR @ dense
+//  fp64 -> 2x fp32
 // ---------------------------------------------------------------------------
-// One output row: res_row[j] = sum_k a_vals[k] * b[a_idcs[k]][j], over the
-// nonzeros [k0, k1) of one CSR row. b is [*, cols] row-major.
-//
-// Three streams, one instruction per element, no scalar address arithmetic in
-// the inner loop:
-//
-//   ft0  b[a_idcs[k]][*]   ft1  res_row (read)   ft2  res_row (write)
-//   ft3  a_vals[k], scalar, broadcast by the fmadd
-//
-// res_row is read and written by two streams over the same addresses. That is
-// safe in this direction only: element j is read before the fmadd that writes
-// it, and each element is written exactly once per pass, so a read stream that
-// has run ahead can only be reading elements this pass has not touched yet.
-//
-// The streams' bounds and strides are identical for every nonzero -- only the
-// b-row pointer moves -- so re-arming between nonzeros is three scfgwi, not a
-// full reconfiguration. What it does cost is one full drain per nonzero
-// (wait_done), because the next pass reads back what this one wrote. Folding
-// several nonzeros into one frep needs an indirect read stream over a_idcs; see
-// the note in main.c.
-//
-// K^T is spiking, so a_vals is all 1.0 and the fmadd could be an fadd -- as it
-// is in sla/snn. It is kept general here at identical cost: one fmadd per
-// element either way, and binary values make it exact.
-static inline void sm_spmm_row(
+// `n` source doubles -> n/2 packed words. vfcpka.s.s builds one word from two
+// fp32 sources, so the body is two converts, one pack and one push. All FP, so
+// it freps: nothing here syncs to the integer pipeline.
+static inline void sm_pack_fp32x2(
+    const double * const src,
+    double * const       dst,
+    uint32_t const       n
+) {
+    uint32_t const wout = n / 2;
+    if (!wout) return;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_1d(0, n, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, wout, sizeof(double));
+    __rt_sssr_cfg_write_ptr((void *)src, 0, __RT_SSSR_REG_RPTR_0);
+    __rt_sssr_cfg_write_ptr(dst,         1, __RT_SSSR_REG_WPTR_0);
+
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        "frep.o     %[nm1], 4, 0, 0     \n"
+        "fcvt.s.d   ft4, ft0            \n"     // lane 0  (pops SSR0)
+        "fcvt.s.d   ft5, ft0            \n"     // lane 1
+        "vfcpka.s.s ft3, ft4, ft5       \n"     // pack into one word
+        "fsgnj.d    ft1, ft3, ft3       \n"     // push   (SSR1)
+        :: [nm1]"r"(wout - 1)
+        : "memory", "ft3", "ft4", "ft5"
+    );
+    __rt_sssr_wait_done(1);
+    __RT_SSSR_BLOCK_END
+}
+
+// ---------------------------------------------------------------------------
+//  fp64 -> 4x fp16
+// ---------------------------------------------------------------------------
+// vfcpk*.h.s takes fp32 sources, so each lane is converted first. Two packs per
+// word: vfcpka fills lanes 0-1, vfcpkb lanes 2-3 of the *same* register, which
+// is why the word is assembled in ft3 and pushed separately -- writing ft1
+// twice would push two words.
+static inline void sm_pack_fp16x4(
+    const double * const src,
+    double * const       dst,
+    uint32_t const       n
+) {
+    uint32_t const wout = n / 4;
+    if (!wout) return;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_1d(0, n, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, wout, sizeof(double));
+    __rt_sssr_cfg_write_ptr((void *)src, 0, __RT_SSSR_REG_RPTR_0);
+    __rt_sssr_cfg_write_ptr(dst,         1, __RT_SSSR_REG_WPTR_0);
+
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        "frep.o     %[nm1], 7, 0, 0     \n"
+        "fcvt.s.d   ft4, ft0            \n"     // lane 0  (pops SSR0)
+        "fcvt.s.d   ft5, ft0            \n"     // lane 1
+        "fcvt.s.d   ft6, ft0            \n"     // lane 2
+        "fcvt.s.d   ft7, ft0            \n"     // lane 3
+        "vfcpka.h.s ft3, ft4, ft5       \n"     // lanes 0-1
+        "vfcpkb.h.s ft3, ft6, ft7       \n"     // lanes 2-3, same word
+        "fsgnj.d    ft1, ft3, ft3       \n"     // push   (SSR1)
+        :: [nm1]"r"(wout - 1)
+        : "memory", "ft3", "ft4", "ft5", "ft6", "ft7"
+    );
+    __rt_sssr_wait_done(1);
+    __RT_SSSR_BLOCK_END
+}
+
+// ---------------------------------------------------------------------------
+//  Packed product: 2x fp32
+// ---------------------------------------------------------------------------
+// One output row, `words` 64-bit words wide (= cols/2 lanes). Same three-stream
+// shape as sm_spmm_row, one vfadd.s per word instead of one fmadd.d per lane.
+static inline void sm_spmm_row_fp32x2(
     const double * const   b,
-    uint32_t const         cols,
-    const double * const   a_vals,
+    uint32_t const         words,
     const uint16_t * const a_idcs,
     uint32_t const         k0,
     uint32_t const         k1,
     double * const         res_row
 ) {
-    for (uint32_t j = 0; j < cols; ++j) res_row[j] = 0.0;
-    if (k1 == k0 || !cols) return;      // empty CSR row: all-zero output row
+    for (uint32_t j = 0; j < words; ++j) res_row[j] = 0.0;
+    if (k1 == k0 || !words) return;
 
     __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 2, __RT_SSSR_REG_REPEAT);
-    __rt_sssr_bound_stride_1d(0, cols, sizeof(double));
-    __rt_sssr_bound_stride_1d(1, cols, sizeof(double));
-    __rt_sssr_bound_stride_1d(2, cols, sizeof(double));
-
-    // ft3 is not one of the three stream-mapped registers, so loading it under
-    // an enabled SSR block is an ordinary fld. Naming it explicitly is what
-    // stops the compiler from staging the value through ft0-ft2.
-    register double av asm("ft3");
+    __rt_sssr_bound_stride_1d(0, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(2, words, sizeof(double));
 
     __RT_SSSR_BLOCK_BEGIN
     for (uint32_t k = k0; k < k1; ++k) {
-        av = a_vals[k];
-        __rt_sssr_cfg_write_ptr((void *)(b + (uint32_t)a_idcs[k] * cols),
+        __rt_sssr_cfg_write_ptr((void *)(b + (uint32_t)a_idcs[k] * words),
                                 0, __RT_SSSR_REG_RPTR_0);
         __rt_sssr_cfg_write_ptr(res_row, 1, __RT_SSSR_REG_RPTR_0);
         __rt_sssr_cfg_write_ptr(res_row, 2, __RT_SSSR_REG_WPTR_0);
         asm volatile (
-            "frep.o  %[nm1], 1, 0, 0            \n"
-            "fmadd.d ft2, ft0, ft3, ft1         \n"   // res += a_vals[k] * b_row
-            :: [nm1]"r"(cols - 1), [av]"f"(av) : "memory"
+            "frep.o   %[nm1], 1, 0, 0   \n"
+            "vfadd.s  ft2, ft0, ft1     \n"     // res += V[row]
+            :: [nm1]"r"(words - 1) : "memory"
         );
         __rt_sssr_wait_done(2);         // next pass reads back what this wrote
     }
     __RT_SSSR_BLOCK_END
 }
 
-// Rows [r0, r1) of the product. Cores split on whole CSR rows, which is also
-// what keeps the output slices disjoint.
-static inline void sm_spmm(
-    const double * const   a_vals,
+// ---------------------------------------------------------------------------
+//  Packed product: 4x fp16
+// ---------------------------------------------------------------------------
+static inline void sm_spmm_row_fp16x4(
+    const double * const   b,
+    uint32_t const         words,
+    const uint16_t * const a_idcs,
+    uint32_t const         k0,
+    uint32_t const         k1,
+    double * const         res_row
+) {
+    for (uint32_t j = 0; j < words; ++j) res_row[j] = 0.0;
+    if (k1 == k0 || !words) return;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 2, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_1d(0, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(2, words, sizeof(double));
+
+    __RT_SSSR_BLOCK_BEGIN
+    for (uint32_t k = k0; k < k1; ++k) {
+        __rt_sssr_cfg_write_ptr((void *)(b + (uint32_t)a_idcs[k] * words),
+                                0, __RT_SSSR_REG_RPTR_0);
+        __rt_sssr_cfg_write_ptr(res_row, 1, __RT_SSSR_REG_RPTR_0);
+        __rt_sssr_cfg_write_ptr(res_row, 2, __RT_SSSR_REG_WPTR_0);
+        asm volatile (
+            "frep.o   %[nm1], 1, 0, 0   \n"
+            "vfadd.h  ft2, ft0, ft1     \n"     // res += V[row]
+            :: [nm1]"r"(words - 1) : "memory"
+        );
+        __rt_sssr_wait_done(2);
+    }
+    __RT_SSSR_BLOCK_END
+}
+
+// Rows [r0, r1) of the packed product. `words` is the packed width of one row.
+static inline void sm_spmm_fp32x2(
     const uint16_t * const a_idcs,
     const uint32_t * const a_ptrs,
     const double * const   b,
-    uint32_t const         cols,
+    uint32_t const         words,
     uint32_t const         r0,
     uint32_t const         r1,
     double * const         res
 ) {
     for (uint32_t r = r0; r < r1; ++r)
-        sm_spmm_row(b, cols, a_vals, a_idcs, a_ptrs[r], a_ptrs[r + 1],
-                    res + r * cols);
+        sm_spmm_row_fp32x2(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
+                           res + r * words);
 }
 
-// Plain-C reference. Same operation order as the kernel -- row by row, nonzero
-// by nonzero, column by column -- so the two agree bit for bit, and so does the
-// golden datagen.py accumulates in that order.
-static inline void sm_spmm_c(
-    const double * const   a_vals,
+static inline void sm_spmm_fp16x4(
     const uint16_t * const a_idcs,
     const uint32_t * const a_ptrs,
     const double * const   b,
-    uint32_t const         cols,
+    uint32_t const         words,
     uint32_t const         r0,
     uint32_t const         r1,
     double * const         res
 ) {
+    for (uint32_t r = r0; r < r1; ++r)
+        sm_spmm_row_fp16x4(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
+                           res + r * words);
+}
+
+// ---------------------------------------------------------------------------
+//  fp64 "packing": a straight copy
+// ---------------------------------------------------------------------------
+// One lane per word, so there is nothing to pack -- but the pipeline still has
+// a pack stage, and giving fp64 a real kernel here is what keeps main.c's call
+// site unconditional. It also prices the stage honestly: the fp64 build pays a
+// copy the packed builds pay a convert for.
+static inline void sm_pack_fp64(
+    const double * const src,
+    double * const       dst,
+    uint32_t const       n
+) {
+    if (!n) return;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_1d(0, n, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, n, sizeof(double));
+    __rt_sssr_cfg_write_ptr((void *)src, 0, __RT_SSSR_REG_RPTR_0);
+    __rt_sssr_cfg_write_ptr(dst,         1, __RT_SSSR_REG_WPTR_0);
+
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        "frep.o  %[nm1], 1, 0, 0 \n"
+        "fsgnj.d ft1, ft0, ft0   \n"
+        :: [nm1]"r"(n - 1) : "memory"
+    );
+    __rt_sssr_wait_done(1);
+    __RT_SSSR_BLOCK_END
+}
+
+// Plain-C pack, in whatever lane type data.h names. Converting through double
+// is what the hardware does too (fcvt.s.d then vfcpk), so the rounding matches.
+static void __attribute__((noinline)) sm_pack_c(
+    const double * const src,
+    double * const       dst,
+    uint32_t const       n
+) {
+    OUT_LANE_T * const out = (OUT_LANE_T *)dst;
+    for (uint32_t i = 0; i < n; ++i) out[i] = (OUT_LANE_T)src[i];
+}
+
+// ---------------------------------------------------------------------------
+//  Unpacked product: fp64, one lane per word
+// ---------------------------------------------------------------------------
+// The same fadd-only shape as the packed kernels so every variant shares one
+// signature. K^T's nonzeros are all 1.0 (it is a LIF's output), so the multiply
+// is the identity and fadd.d is the whole inner loop.
+static inline void sm_spmm_row_fp64(
+    const double * const   b,
+    uint32_t const         words,
+    const uint16_t * const a_idcs,
+    uint32_t const         k0,
+    uint32_t const         k1,
+    double * const         res_row
+) {
+    for (uint32_t j = 0; j < words; ++j) res_row[j] = 0.0;
+    if (k1 == k0 || !words) return;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 2, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_1d(0, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(1, words, sizeof(double));
+    __rt_sssr_bound_stride_1d(2, words, sizeof(double));
+
+    __RT_SSSR_BLOCK_BEGIN
+    for (uint32_t k = k0; k < k1; ++k) {
+        __rt_sssr_cfg_write_ptr((void *)(b + (uint32_t)a_idcs[k] * words),
+                                0, __RT_SSSR_REG_RPTR_0);
+        __rt_sssr_cfg_write_ptr(res_row, 1, __RT_SSSR_REG_RPTR_0);
+        __rt_sssr_cfg_write_ptr(res_row, 2, __RT_SSSR_REG_WPTR_0);
+        asm volatile (
+            "frep.o %[nm1], 1, 0, 0     \n"
+            "fadd.d ft2, ft0, ft1       \n"     // res += V[row]
+            :: [nm1]"r"(words - 1) : "memory"
+        );
+        __rt_sssr_wait_done(2);
+    }
+    __RT_SSSR_BLOCK_END
+}
+
+static inline void sm_spmm_fp64(
+    const uint16_t * const a_idcs,
+    const uint32_t * const a_ptrs,
+    const double * const   b,
+    uint32_t const         words,
+    uint32_t const         r0,
+    uint32_t const         r1,
+    double * const         res
+) {
+    for (uint32_t r = r0; r < r1; ++r)
+        sm_spmm_row_fp64(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
+                         res + r * words);
+}
+
+// Plain-C product, in lanes rather than words so it is dtype-agnostic. Same
+// accumulation order as the streamed kernels -- nonzero by nonzero, lane by
+// lane -- which is what lets the goldens be compared at atol = 0.
+static void __attribute__((noinline)) sm_spmm_c_lanes(
+    const uint16_t * const a_idcs,
+    const uint32_t * const a_ptrs,
+    const double * const   b,
+    uint32_t const         words,
+    uint32_t const         r0,
+    uint32_t const         r1,
+    double * const         res
+) {
+    const OUT_LANE_T * const bl = (const OUT_LANE_T *)b;
+    OUT_LANE_T * const       rl = (OUT_LANE_T *)res;
+    uint32_t const           lanes = words * OUT_LANES;
+
     for (uint32_t r = r0; r < r1; ++r) {
-        double * const row = res + r * cols;
-        for (uint32_t j = 0; j < cols; ++j) row[j] = 0.0;
+        OUT_LANE_T * const row = rl + r * lanes;
+        for (uint32_t j = 0; j < lanes; ++j) row[j] = (OUT_LANE_T)0.0;
         for (uint32_t k = a_ptrs[r]; k < a_ptrs[r + 1]; ++k) {
-            const double * const brow = b + (uint32_t)a_idcs[k] * cols;
-            for (uint32_t j = 0; j < cols; ++j)
-                row[j] = __builtin_fma(a_vals[k], brow[j], row[j]);
+            const OUT_LANE_T * const brow = bl + (uint32_t)a_idcs[k] * lanes;
+            for (uint32_t j = 0; j < lanes; ++j)
+                row[j] = (OUT_LANE_T)(row[j] + brow[j]);
         }
     }
 }
