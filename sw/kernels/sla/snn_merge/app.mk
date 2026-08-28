@@ -7,6 +7,9 @@ $(APP)_INCDIRS   := $(SN_ROOT)/sw/kernels/sla/$(APP)/data
 # copy would drift. It takes everything it needs (TIMESTEPS, WORDS, UNROLL,
 # LIF_K1/K2/VTH, NEURONS, SIMD_COLS, LANE_T) from *this* app's data.h.
 $(APP)_INCDIRS   += $(SN_ROOT)/sw/kernels/sla/lif/src
+# snn.h likewise: the inner-product product form is sla/snn's own kernels swept
+# over every column word of V, not a copy of them (snn_merge.h).
+$(APP)_INCDIRS   += $(SN_ROOT)/sw/kernels/sla/snn/src
 
 # No variant knob here: `plain_c` in data/params.json picks the streamed
 # kernels or their plain-C references, and datagen.py emits SM_KERNEL for

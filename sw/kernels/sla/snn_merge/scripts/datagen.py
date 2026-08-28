@@ -52,6 +52,12 @@
 #                 arithmetic stays exact. Raising input_scale raises the spike
 #                 rate, which is what sets K's density and so the whole
 #                 pipeline's cost -- the real drive is ~2.8% dense.
+#   spmm_form     which product kernel runs: 'row_accum' freps over a row of
+#                 V and re-arms three streams per nonzero (sm_spmm_*);
+#                 'inner_prod' freps over the CSR row's nonzeros and gathers V
+#                 through one indirect SSR (sla/snn's kernels, swept over every
+#                 column word). Which wins is set by which count is larger --
+#                 PLAN.md S-F3. Both check against the same goldens.
 #   num_workers   the LIF splits over neuron words, the product over CSR rows.
 #   unroll        4 interleaved membrane chains; neurons must tile
 #                 num_workers*unroll.
@@ -91,6 +97,14 @@ OUT_MODES = {
 # Which kernel each stage binds to KTYPE, per CLAUDE.md. One knob picks the
 # whole build: streamed kernels, or their plain-C references instead.
 KERNEL_IDS = ['SM_KERNEL_STREAMED', 'SM_KERNEL_PLAIN_C']
+
+# Which product form runs, per PLAN.md S-F3. Independent of out_mode and of
+# plain_c: it selects between two kernels that compute the same thing, so both
+# are checked against the same goldens and the pair is the measurement.
+SPMM_FORMS = {
+    'row_accum':  'SM_SPMM_ROW_ACCUM',
+    'inner_prod': 'SM_SPMM_INNER_PROD',
+}
 
 
 def lif_step(V, X, k1, k2, vth):
@@ -178,6 +192,10 @@ class SnnMergeDataGen(DataGen):
         imax    = int(p.get('input_max', 4))
         iscale  = float(p.get('input_scale', 0.5))
         plain_c = bool(p.get('plain_c', False))
+        spmm_form = p.get('spmm_form', 'row_accum')
+        if spmm_form not in SPMM_FORMS:
+            raise ValueError(
+                f"unknown spmm_form {spmm_form!r}, pick one of {list(SPMM_FORMS)}")
         out_mode = p.get('out_mode', 'fp64')
         if out_mode not in OUT_MODES:
             raise ValueError(f"unknown out_mode {out_mode!r}, pick one of {list(OUT_MODES)}")
@@ -272,6 +290,20 @@ class SnnMergeDataGen(DataGen):
         g_v_packed = v.astype(out_dt)
         g_res_packed = g_res.astype(out_dt)
 
+        # -- the scaled index view, for the inner-product form ---------------
+        # a_idcs_b[k] = a_idcs[k] * row_words. The indirect SSR addresses B as
+        # b + (idx << b_shift) in 64-bit words, and hd = 96 makes row_words
+        # 96 / 48 / 24 -- never a power of two -- so the row stride rides in
+        # the index and b_shift stays 0, which is the configuration sla/snn
+        # already verifies. Reasoning in snn_merge.h.
+        row_words = hd // lanes
+        idx_max = int(a_idcs.max()) * row_words if nnz else 0
+        if idx_max > 0xFFFF:
+            raise ValueError(
+                f'scaled index {idx_max} overflows uint16: {seq} rows of '
+                f'{row_words} words. Lower head_dim or widen out lanes.')
+        a_idcs_b = (a_idcs.astype(np.uint32) * row_words).astype(np.uint16)
+
         rate_k = np.count_nonzero(s_k) / s_k.size
         rate_v = np.count_nonzero(s_v) / s_v.size
         print(f"LIF: [{T}, {neurons}] stimulus -> spikes, tau={tau} "
@@ -284,11 +316,14 @@ class SnnMergeDataGen(DataGen):
         print(f"  CSR rows: min {rl.min()}, max {rl.max()}, mean {rl.mean():.2f}, "
               f"{(rl == 0).sum()} empty")
         print(f"res:  [{hd}, {hd}] = K^T @ V, max element {g_res.max():.0f}")
+        print(f"product form: {spmm_form}  (frep = {'nnz per CSR row' if spmm_form == 'inner_prod' else 'row words'}, "
+              f"row_words = {row_words}, max scaled index {idx_max})")
         print(f"work split: LIF {words} words over {workers} workers "
               f"({words // tile} blocks each); product {hd} rows over {workers}")
 
         # -- TCDM footprint, counted off main.c's buffer list -----------------
-        csr_triple = hd * seq * 8 + hd * seq * 2 + (hd + 1) * 4
+        # + hd*seq*2 again for a_idcs_b, the scaled index view
+        csr_triple = hd * seq * 8 + 2 * hd * seq * 2 + (hd + 1) * 4
         total = (2 * T * words          # x_k, x_v
                  + 2 * T * words        # k, v  (the fp64 LIF outputs)
                  + seq * hd // lanes    # v packed for the product
@@ -299,6 +334,7 @@ class SnnMergeDataGen(DataGen):
         validate_tcdm_footprint(total, silent=True)
 
         kernel_id = 'SM_KERNEL_PLAIN_C' if plain_c else 'SM_KERNEL_STREAMED'
+        form_id = SPMM_FORMS[spmm_form]
         out_id = 'SM_OUT_' + out_mode.upper()
 
         hh  = emit_license() + "\n"
@@ -327,7 +363,7 @@ class SnnMergeDataGen(DataGen):
         hh += f"#define OUT_LANE_T  {out_ctype}\n"
         hh += f"#define V_WORDS     {seq * hd // lanes}\n"
         hh += f"#define RES_WORDS   {hd * hd // lanes}\n"
-        hh += f"#define ROW_WORDS   {hd // lanes}\n"
+        hh += f"#define ROW_WORDS   {row_words}\n"
         hh += f"#define NUM_WORKERS {workers}\n\n"
 
         hh += "// Kernel selection: `plain_c` in params.json. main.c binds one of\n"
@@ -337,7 +373,10 @@ class SnnMergeDataGen(DataGen):
         hh += f"#define SM_KERNEL           {kernel_id}\n"
         for i, name in enumerate(['SM_OUT_FP64', 'SM_OUT_FP32X2', 'SM_OUT_FP16X4']):
             hh += f"#define {name:<20s} {i}\n"
-        hh += f"#define SM_OUT              {out_id}\n\n"
+        hh += f"#define SM_OUT              {out_id}\n"
+        for i, name in enumerate(SPMM_FORMS.values()):
+            hh += f"#define {name:<20s} {i}\n"
+        hh += f"#define SM_SPMM_FORM        {form_id}\n\n"
 
         for ctype, name, arr in (
             ('double',   'x_k',           x_k.reshape(-1)),
@@ -346,6 +385,7 @@ class SnnMergeDataGen(DataGen):
             ('double',   'golden_v',      v.reshape(-1)),
             ('double',   'golden_a_vals', a_vals),
             ('uint16_t', 'golden_a_idcs', a_idcs),
+            ('uint16_t', 'golden_a_idcs_b', a_idcs_b),
             ('uint32_t', 'golden_a_ptrs', a_ptrs),
             ('double',   'golden_res',    g_res.reshape(-1)),
             (out_ctype,  'golden_v_packed',   g_v_packed.reshape(-1)),

@@ -32,6 +32,7 @@
 
 #include <stdint.h>
 #include "runtime.h"
+#include "snn.h"       // sla/snn/src, on the include path via app.mk
 
 // Every frep here repeats a matrix dimension's worth of times, far below the
 // 2^16 one frep can express (snitch_sequencer.sv, LoopIterBits = 16), so none
@@ -310,6 +311,7 @@ static inline void sm_spmm_row_fp16x4(
 // Rows [r0, r1) of the packed product. `words` is the packed width of one row.
 static inline void sm_spmm_fp32x2(
     const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
     const uint32_t * const a_ptrs,
     const double * const   b,
     uint32_t const         words,
@@ -317,6 +319,7 @@ static inline void sm_spmm_fp32x2(
     uint32_t const         r1,
     double * const         res
 ) {
+    (void)a_idcs_b;              // the row-accumulate form scales inline
     for (uint32_t r = r0; r < r1; ++r)
         sm_spmm_row_fp32x2(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
                            res + r * words);
@@ -324,6 +327,7 @@ static inline void sm_spmm_fp32x2(
 
 static inline void sm_spmm_fp16x4(
     const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
     const uint32_t * const a_ptrs,
     const double * const   b,
     uint32_t const         words,
@@ -331,6 +335,7 @@ static inline void sm_spmm_fp16x4(
     uint32_t const         r1,
     double * const         res
 ) {
+    (void)a_idcs_b;              // the row-accumulate form scales inline
     for (uint32_t r = r0; r < r1; ++r)
         sm_spmm_row_fp16x4(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
                            res + r * words);
@@ -420,6 +425,7 @@ static inline void sm_spmm_row_fp64(
 
 static inline void sm_spmm_fp64(
     const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
     const uint32_t * const a_ptrs,
     const double * const   b,
     uint32_t const         words,
@@ -427,6 +433,7 @@ static inline void sm_spmm_fp64(
     uint32_t const         r1,
     double * const         res
 ) {
+    (void)a_idcs_b;              // the row-accumulate form scales inline
     for (uint32_t r = r0; r < r1; ++r)
         sm_spmm_row_fp64(b, words, a_idcs, a_ptrs[r], a_ptrs[r + 1],
                          res + r * words);
@@ -437,6 +444,7 @@ static inline void sm_spmm_fp64(
 // lane -- which is what lets the goldens be compared at atol = 0.
 static void __attribute__((noinline)) sm_spmm_c_lanes(
     const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
     const uint32_t * const a_ptrs,
     const double * const   b,
     uint32_t const         words,
@@ -444,6 +452,7 @@ static void __attribute__((noinline)) sm_spmm_c_lanes(
     uint32_t const         r1,
     double * const         res
 ) {
+    (void)a_idcs_b;              // the row-accumulate form scales inline
     const OUT_LANE_T * const bl = (const OUT_LANE_T *)b;
     OUT_LANE_T * const       rl = (OUT_LANE_T *)res;
     uint32_t const           lanes = words * OUT_LANES;
@@ -457,4 +466,177 @@ static void __attribute__((noinline)) sm_spmm_c_lanes(
                 row[j] = (OUT_LANE_T)(row[j] + brow[j]);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+//  The inner-product form: sla/snn's kernels, over the whole of B
+// ---------------------------------------------------------------------------
+// Everything above walks the sparse operand's nonzeros in the *outer* loop and
+// freps over a row of B. sla/snn does the opposite -- it freps over the CSR
+// row's nonzeros and gathers B through an indirect SSR -- and which one wins is
+// set entirely by which of those two counts is larger (PLAN.md S-F3). Having
+// both here, against the same goldens and in the same binary, is what turns
+// that into a measurement instead of an argument.
+//
+//     row-accumulate  frep = words       arm 3 streams + drain, per nonzero
+//     inner-product   frep = nnz/row     arm 1 stream, per call
+//
+// snn.h's `__sla_inl_issr_sm16_dv_innerp_d_fadd*` already multiply a CSR by a
+// dense operand -- just a *one-word-wide* one. `dv` is the name for that: one
+// 64-bit register holds the whole result of a row, i.e. SIMD_COLS columns. The
+// `dm` kernels below sweep the full matrix by advancing the B base and the
+// result base one word at a time, `b_cols_words` times.
+//
+// **The kernels themselves are not touched.** This is an outer loop and
+// nothing else: each pass re-arms one SSR and re-walks the index list, which
+// costs ~5 instructions per (row range, column word) against a frep of nnz.
+// The alternative -- one arm and an affine dimension nested inside the
+// indirect one -- is worth ~3% here and needs RTL semantics the runtime
+// headers do not state, so it is PLAN.md S7 and not this.
+//
+// ---------------------------------------------------------------------------
+//  Why the indices are pre-scaled instead of shifted
+// ---------------------------------------------------------------------------
+// The indirect SSR forms its address as `b_vals + (idx << b_shift)` in 64-bit
+// words, so a B whose row is not a power-of-two number of words cannot be
+// addressed by the shift at all. Ours never is: hd = 96 gives 96 / 48 / 24
+// words at fp64 / fp32x2 / fp16x4.
+//
+// So `b_shift` stays 0 -- the exact configuration sla/snn runs and verifies --
+// and the *index* carries the row stride instead: `a_idcs_b[k] = a_idcs[k] *
+// words`. One O(nnz) integer pass, amortised over every column word and both
+// operands, and it removes the power-of-two constraint entirely rather than
+// forcing V to be padded. It costs a uint16 range check, which datagen.py
+// enforces: `(cols - 1) * words` must fit 16 bits.
+//
+// a_idcs is kept as the true column index, because that is what stage 1's
+// golden checks and what the CSR contract means. The scaled array is a second,
+// separately verified view of it.
+
+// Scale CSR column indices into B-row word offsets. Integer work, so no frep:
+// snitch_sequencer.sv excludes anything that syncs to the integer pipeline.
+static inline void sm_scale_idcs(
+    const uint16_t * const src,
+    uint16_t * const       dst,
+    uint32_t const         nnz,
+    uint32_t const         words
+) {
+    for (uint32_t k = 0; k < nnz; ++k)
+        dst[k] = (uint16_t)((uint32_t)src[k] * words);
+}
+
+// -- the dense-matrix kernels, one per lane width ---------------------------
+// Signature is snn.h's `dv` signature with `b_cols_words` inserted after
+// b_shift, matching how `__sla_inl_issr_sm8_dm_bstatic` carries `res_maj_len`.
+// `a_vals` is unused, as it is in the `dv` kernels: K^T is a LIF's output so
+// every nonzero is exactly 1.0 and the product is fadd-only.
+
+static inline void __sla_inl_issr_sm16_dm_innerp_d_fadd(
+    double *   a_vals,
+    uint16_t * a_idcs,
+    uint32_t * a_ptrs,
+    uint32_t   a_rows,
+    double *   b_vals,
+    uint32_t   b_shift,
+    uint32_t   b_cols_words,
+    double *   res,
+    uint32_t   res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd(
+            a_vals, a_idcs, a_ptrs, a_rows,
+            b_vals + w, b_shift, res + w, res_stride);
+}
+
+static inline void __sla_inl_issr_sm16_dm_innerp_d_fadd_simd32(
+    double *   a_vals,
+    uint16_t * a_idcs,
+    uint32_t * a_ptrs,
+    uint32_t   a_rows,
+    double *   b_vals,
+    uint32_t   b_shift,
+    uint32_t   b_cols_words,
+    double *   res,
+    uint32_t   res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd_simd32(
+            a_vals, a_idcs, a_ptrs, a_rows,
+            b_vals + w, b_shift, res + w, res_stride);
+}
+
+static inline void __sla_inl_issr_sm16_dm_innerp_d_fadd_simd16(
+    double *   a_vals,
+    uint16_t * a_idcs,
+    uint32_t * a_ptrs,
+    uint32_t   a_rows,
+    double *   b_vals,
+    uint32_t   b_shift,
+    uint32_t   b_cols_words,
+    double *   res,
+    uint32_t   res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd_simd16(
+            a_vals, a_idcs, a_ptrs, a_rows,
+            b_vals + w, b_shift, res + w, res_stride);
+}
+
+// -- bound to KTYPE_SPMM, so they carry the row-accumulate signature --------
+// `a_ptrs + r0` is what the dv kernels want: they read a_ptrs[0] as the
+// pre-pointer of their first row, exactly as cluster_spmv.h hands them
+// `info->rowptrs + (r_scoop - 1)`. `words` is both B's row stride (already
+// baked into a_idcs_b) and the result's, so it is passed as res_stride too.
+// The `r1 <= r0` guard matters: a zero-length row range would make the kernel
+// read a_ptrs[0] and a_ptrs[0] as its own end pointer and fall through.
+
+static inline void sm_spmm_innerp_fp64(
+    const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
+    const uint32_t * const a_ptrs,
+    const double * const   b,
+    uint32_t const         words,
+    uint32_t const         r0,
+    uint32_t const         r1,
+    double * const         res
+) {
+    (void)a_idcs;                // the inner-product form reads the scaled view
+    if (r1 <= r0 || !words) return;
+    __sla_inl_issr_sm16_dm_innerp_d_fadd(
+        (double *)0, (uint16_t *)a_idcs_b, (uint32_t *)a_ptrs + r0, r1 - r0,
+        (double *)b, 0, words, res + (uint32_t)r0 * words, words);
+}
+
+static inline void sm_spmm_innerp_fp32x2(
+    const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
+    const uint32_t * const a_ptrs,
+    const double * const   b,
+    uint32_t const         words,
+    uint32_t const         r0,
+    uint32_t const         r1,
+    double * const         res
+) {
+    (void)a_idcs;
+    if (r1 <= r0 || !words) return;
+    __sla_inl_issr_sm16_dm_innerp_d_fadd_simd32(
+        (double *)0, (uint16_t *)a_idcs_b, (uint32_t *)a_ptrs + r0, r1 - r0,
+        (double *)b, 0, words, res + (uint32_t)r0 * words, words);
+}
+
+static inline void sm_spmm_innerp_fp16x4(
+    const uint16_t * const a_idcs,
+    const uint16_t * const a_idcs_b,
+    const uint32_t * const a_ptrs,
+    const double * const   b,
+    uint32_t const         words,
+    uint32_t const         r0,
+    uint32_t const         r1,
+    double * const         res
+) {
+    (void)a_idcs;
+    if (r1 <= r0 || !words) return;
+    __sla_inl_issr_sm16_dm_innerp_d_fadd_simd16(
+        (double *)0, (uint16_t *)a_idcs_b, (uint32_t *)a_ptrs + r0, r1 - r0,
+        (double *)b, 0, words, res + (uint32_t)r0 * words, words);
 }

@@ -48,14 +48,17 @@
     #define KTYPE_LIF  lif_update_fp64
     #define KTYPE_CSR  sm_to_csr
   #if   SM_OUT == SM_OUT_FP64
-    #define KTYPE_PACK sm_pack_fp64
-    #define KTYPE_SPMM sm_spmm_fp64
+    #define KTYPE_PACK    sm_pack_fp64
+    #define KTYPE_SPMM_RA sm_spmm_fp64
+    #define KTYPE_SPMM_IP sm_spmm_innerp_fp64
   #elif SM_OUT == SM_OUT_FP32X2
-    #define KTYPE_PACK sm_pack_fp32x2
-    #define KTYPE_SPMM sm_spmm_fp32x2
+    #define KTYPE_PACK    sm_pack_fp32x2
+    #define KTYPE_SPMM_RA sm_spmm_fp32x2
+    #define KTYPE_SPMM_IP sm_spmm_innerp_fp32x2
   #elif SM_OUT == SM_OUT_FP16X4
-    #define KTYPE_PACK sm_pack_fp16x4
-    #define KTYPE_SPMM sm_spmm_fp16x4
+    #define KTYPE_PACK    sm_pack_fp16x4
+    #define KTYPE_SPMM_RA sm_spmm_fp16x4
+    #define KTYPE_SPMM_IP sm_spmm_innerp_fp16x4
   #else
     #error "SM_OUT is not one of the values data.h defines -- check `out_mode` in data/params.json"
   #endif
@@ -63,9 +66,26 @@
     #define KTYPE_LIF  lif_update_c
     #define KTYPE_CSR  sm_to_csr_c
     #define KTYPE_PACK sm_pack_c
-    #define KTYPE_SPMM sm_spmm_c_lanes
+    // One plain-C product, and it is the reference for both forms.
+    #define KTYPE_SPMM_RA sm_spmm_c_lanes
+    #define KTYPE_SPMM_IP sm_spmm_c_lanes
 #else
     #error "SM_KERNEL is not one of the values data.h defines -- check `plain_c` in data/params.json"
+#endif
+
+// ...and which of the two product forms runs. They compute the same thing by
+// opposite loop orders -- row-accumulate freps over a row of V and re-arms
+// three streams per nonzero; inner-product freps over the CSR row's nonzeros
+// and gathers V through one indirect SSR. Both are checked against the same
+// goldens, so the pair is a measurement (PLAN.md S-F3), not a choice of one.
+#if   SM_SPMM_FORM == SM_SPMM_ROW_ACCUM
+    #define KTYPE_SPMM KTYPE_SPMM_RA
+    #define FORM_NAME  "row accumulate"
+#elif SM_SPMM_FORM == SM_SPMM_INNER_PROD
+    #define KTYPE_SPMM KTYPE_SPMM_IP
+    #define FORM_NAME  "inner product"
+#else
+    #error "SM_SPMM_FORM is not one of the values data.h defines -- check `spmm_form` in data/params.json"
 #endif
 
 typedef LANE_T lane_t;
@@ -82,12 +102,19 @@ static_assert(WORDS % (NUM_WORKERS * UNROLL) == 0,
               "neuron words must tile num_workers*unroll -- see datagen.py");
 static_assert(CSR_ROWS == HEAD_DIM && CSR_COLS == SEQ_LEN, "K^T is [hd, seq]");
 static_assert(RES_LEN == HEAD_DIM * HEAD_DIM, "res is [hd, hd]");
+// The inner-product form carries V's row stride inside the index instead of in
+// the SSR's shift, so the scaled index must still fit the uint16 a_idcs is.
+// datagen.py refuses the shape that would overflow; this is the same check at
+// compile time, so the two cannot drift.
+static_assert((CSR_COLS - 1) * ROW_WORDS <= 0xFFFF,
+              "a_idcs_b[k] = a_idcs[k]*ROW_WORDS must fit uint16 -- see snn_merge.h");
 
 // Outputs, in L3 so verify.py can read them back after simulation.
 double   __attribute__((section(".data"))) res_k[STIM_LEN];
 double   __attribute__((section(".data"))) res_v[STIM_LEN];
 double   __attribute__((section(".data"))) res_a_vals[MAX_NNZ];
 uint16_t __attribute__((section(".data"))) res_a_idcs[MAX_NNZ];
+uint16_t __attribute__((section(".data"))) res_a_idcs_b[MAX_NNZ];
 uint32_t __attribute__((section(".data"))) res_a_ptrs[CSR_ROWS + 1];
 double   __attribute__((section(".data"))) res_out[RES_WORDS];
 double   __attribute__((section(".data"))) res_vpacked[V_WORDS];
@@ -96,10 +123,16 @@ uint32_t __attribute__((section(".data"))) res_nnz;
 // Per-stage cycles. The LIF and the product are split over workers, so the
 // slowest worker is the honest number; the compaction is single-core.
 uint32_t __attribute__((section(".data"))) cycle_lif, cycle_lif_max;
-uint32_t __attribute__((section(".data"))) cycle_csr;
+uint32_t __attribute__((section(".data"))) cycle_csr, cycle_scale;
 uint32_t __attribute__((section(".data"))) cycle_pack, cycle_pack_max;
 uint32_t __attribute__((section(".data"))) cycle_spmm, cycle_spmm_max;
 uint32_t __attribute__((section(".data"))) busy_lif, busy_spmm;
+
+// Per-check mismatch counts. main() can only return 8 bits, so a bare total
+// says "something is wrong" and nothing more -- these say which stage. Written
+// by core 0 during verification and read back by verify.py.
+uint32_t __attribute__((section(".data")))
+    err_lif, err_csr, err_idcs, err_idcs_b, err_ptrs, err_vpacked, err_res;
 
 typedef struct {
     double   x_k[STIM_LEN];         // stimulus, DMA'd in
@@ -110,6 +143,10 @@ typedef struct {
     double   v[STIM_LEN];
     double   a_vals[MAX_NNZ];
     uint16_t a_idcs[MAX_NNZ];
+    // The same indices scaled by ROW_WORDS, i.e. V-row offsets in 64-bit words.
+    // Only the inner-product form reads it; it is built either way so the two
+    // builds run the same pipeline and their cycle counts compare directly.
+    uint16_t a_idcs_b[MAX_NNZ];
     uint32_t a_ptrs[CSR_ROWS + 1];
     // V again, lane-packed, and the packed result. At OUT_LANES = 4 the result
     // is a quarter of its fp64 size -- 18.4 kB instead of 73.7 at hd = 96.
@@ -168,6 +205,14 @@ int main() {
         res_nnz = KTYPE_CSR(__tcdm.k, CSR_ROWS, CSR_COLS, 1, HEAD_DIM,
                             __tcdm.a_vals, __tcdm.a_idcs, __tcdm.a_ptrs);
         cycle_csr = __rt_get_timer() - t;
+
+        // -- 1a: the scaled index view --------------------------------------
+        // O(nnz) integer work, single core like the compaction above, and
+        // amortised over every column word of the product. Built in both
+        // builds so the two forms are timed against the same pipeline.
+        t = __rt_get_timer();
+        sm_scale_idcs(__tcdm.a_idcs, __tcdm.a_idcs_b, res_nnz, ROW_WORDS);
+        cycle_scale = __rt_get_timer() - t;
     }
     snrt_cluster_hw_barrier();
 
@@ -192,7 +237,7 @@ int main() {
         uint32_t const r0 = (coreid * CSR_ROWS) / NUM_WORKERS;
         uint32_t const r1 = ((coreid + 1) * CSR_ROWS) / NUM_WORKERS;
         t = __rt_get_timer();
-        KTYPE_SPMM(__tcdm.a_idcs, __tcdm.a_ptrs, __tcdm.v_packed,
+        KTYPE_SPMM(__tcdm.a_idcs, __tcdm.a_idcs_b, __tcdm.a_ptrs, __tcdm.v_packed,
                    ROW_WORDS, r0, r1, __tcdm.res);
         __rt_fpu_fence_full();
         __tcdm.cycles_spmm[coreid] = __rt_get_timer() - t;
@@ -221,6 +266,7 @@ int main() {
         snrt_dma_start_1d(res_v,      __tcdm.v,      sizeof(res_v), 0);
         snrt_dma_start_1d(res_a_vals, __tcdm.a_vals, sizeof(res_a_vals), 0);
         snrt_dma_start_1d(res_a_idcs, __tcdm.a_idcs, sizeof(res_a_idcs), 0);
+        snrt_dma_start_1d(res_a_idcs_b, __tcdm.a_idcs_b, sizeof(res_a_idcs_b), 0);
         snrt_dma_start_1d(res_a_ptrs, __tcdm.a_ptrs, sizeof(res_a_ptrs), 0);
         snrt_dma_start_1d(res_vpacked, __tcdm.v_packed, sizeof(res_vpacked), 0);
         snrt_dma_start_1d(res_out,    __tcdm.res,    sizeof(res_out), 0);
@@ -236,18 +282,19 @@ int main() {
     // 0a / 0b: the spike trains. A wrong LIF poisons everything downstream, so
     // check it here rather than inferring it from the product.
     for (uint32_t i = 0; i < STIM_LEN; ++i) {
-        if (__tcdm.k[i] != golden_k[i]) ++errs;
-        if (__tcdm.v[i] != golden_v[i]) ++errs;
+        if (__tcdm.k[i] != golden_k[i]) ++err_lif;
+        if (__tcdm.v[i] != golden_v[i]) ++err_lif;
     }
 
     // 1: the CSR built off the LIF's own output, read transposed.
-    if (res_nnz != CSR_NNZ) ++errs;
+    if (res_nnz != CSR_NNZ) ++err_csr;
     for (uint32_t i = 0; i < CSR_NNZ; ++i) {
-        if (__tcdm.a_vals[i] != golden_a_vals[i]) ++errs;
-        if (__tcdm.a_idcs[i] != golden_a_idcs[i]) ++errs;
+        if (__tcdm.a_vals[i] != golden_a_vals[i]) ++err_csr;
+        if (__tcdm.a_idcs[i] != golden_a_idcs[i]) ++err_idcs;
+        if (__tcdm.a_idcs_b[i] != golden_a_idcs_b[i]) ++err_idcs_b;
     }
     for (uint32_t r = 0; r <= CSR_ROWS; ++r)
-        if (__tcdm.a_ptrs[r] != golden_a_ptrs[r]) ++errs;
+        if (__tcdm.a_ptrs[r] != golden_a_ptrs[r]) ++err_ptrs;
 
     // 1b / 2: the packed V and the product, compared lane by lane. The values
     // are small integers (row sums of 0/1), exact in every lane width, so this
@@ -256,10 +303,17 @@ int main() {
         const OUT_LANE_T * const vp = (const OUT_LANE_T *)__tcdm.v_packed;
         const OUT_LANE_T * const rp = (const OUT_LANE_T *)__tcdm.res;
         for (uint32_t i = 0; i < SEQ_LEN * HEAD_DIM; ++i)
-            if ((double)vp[i] != (double)golden_v_packed[i]) ++errs;
+            if ((double)vp[i] != (double)golden_v_packed[i]) ++err_vpacked;
         for (uint32_t i = 0; i < RES_LEN; ++i)
-            if ((double)rp[i] != (double)golden_res_packed[i]) ++errs;
+            if ((double)rp[i] != (double)golden_res_packed[i]) ++err_res;
     }
 
-    return errs;
+    errs = err_lif + err_csr + err_idcs + err_idcs_b + err_ptrs
+         + err_vpacked + err_res;
+
+    // main()'s return value is the process exit code, 8 bits wide, so a raw
+    // count can alias to 0 and read as a pass -- RES_LEN alone is 9216 here.
+    // Clamp so "nonzero means failure" actually holds; verify.py reports the
+    // true mismatch count from simulation memory.
+    return errs > 255u ? 255u : errs;
 }

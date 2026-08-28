@@ -3,6 +3,7 @@
     "n_tokens": 4,
     "head_dim": 96,
     "plain_c": false,
+    "spmm_form": "inner_prod",
     "out_mode": "fp16x4",
     "tau": 2.0,
     "v_threshold": 0.5,
