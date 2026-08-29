@@ -3,8 +3,8 @@
 # Licensed under the Apache License, Version 2.0, see LICENSE for details.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Out-of-simulation check of the LIF -> K^T CSR -> K^T V pipeline, and the only
-# place its per-stage cycles are reported. main.c already verifies in-binary and
+# Out-of-simulation check of the conv -> BN -> LIF -> K^T CSR -> K^T V pipeline,
+# and the only place its per-stage cycles are reported. main.c already verifies in-binary and
 # returns the error count, so the checks here are belt-and-braces.
 #
 #   uv run --project /repo sw/kernels/sla/snn_merge/scripts/verify.py \
@@ -21,14 +21,19 @@ from snitch.util.sim.verif_utils import Verifier
 
 class SnnMergeVerifier(Verifier):
 
-    OUTPUT_UIDS = ['res_k', 'res_v', 'res_a_vals', 'res_a_idcs', 'res_a_ptrs',
+    # Every symbol checked below has to be listed here: get_output_from_symbol()
+    # reads only what was captured, so a missing uid silently checks nothing
+    # (sla/lif measured nothing for weeks that way).
+    OUTPUT_UIDS = ['res_conv_k', 'res_conv_v', 'res_bn_k', 'res_bn_v',
+                   'res_k', 'res_v', 'res_a_vals', 'res_a_idcs', 'res_a_ptrs',
                    'res_out', 'res_nnz', 'res_a_idcs_b',
                    'res_vpacked',
+                   'cycle_conv', 'cycle_conv_max', 'cycle_bn', 'cycle_bn_max',
                    'cycle_lif', 'cycle_lif_max', 'cycle_csr', 'cycle_scale',
                    'cycle_pack', 'cycle_pack_max',
                    'cycle_spmm', 'cycle_spmm_max', 'busy_lif', 'busy_spmm',
-                   'err_lif', 'err_csr', 'err_idcs', 'err_idcs_b', 'err_ptrs',
-                   'err_vpacked', 'err_res']
+                   'err_conv', 'err_bn', 'err_lif', 'err_csr', 'err_idcs',
+                   'err_idcs_b', 'err_ptrs', 'err_vpacked', 'err_res']
 
     # from_buffer() knows only uint32_t/float/double/__fp16 and silently returns
     # None for anything else, so uint16 arrays go through numpy directly.
@@ -53,8 +58,10 @@ class SnnMergeVerifier(Verifier):
         return want[:len(self.get_actual_results())]
 
     def check_results(self, *args):
-        # The LIF's stimulus is dyadic so its arithmetic is exact, spikes are
-        # exactly 0.0 or 1.0, and the product sums them. Equality throughout.
+        # The whole front-end is dyadic and small -- datagen.py proves it in
+        # exact rationals -- so the conv sums, the BN's multiply-add and the
+        # LIF's recurrence are all exact, spikes are exactly 0.0 or 1.0, and the
+        # product sums them. Equality throughout.
         retcode = super().check_results(*args, atol=0)
 
         def cmp(name, got, want):
@@ -62,6 +69,13 @@ class SnnMergeVerifier(Verifier):
             if len(got) != len(want) or not np.array_equal(got, want):
                 print(f"FAIL: {name} differs")
                 retcode = 1
+
+        for nm, uid, gold in (('conv K', 'res_conv_k', 'golden_conv_k'),
+                              ('conv V', 'res_conv_v', 'golden_conv_v'),
+                              ('BN K',   'res_bn_k',   'golden_bn_k'),
+                              ('BN V',   'res_bn_v',   'golden_bn_v')):
+            cmp(f'{uid} ({nm})', self.get_output_from_symbol(uid, 'double'),
+                self.get_input_from_symbol(gold, 'double'))
 
         k = self.get_output_from_symbol('res_k', 'double')
         v = self.get_output_from_symbol('res_v', 'double')
@@ -85,8 +99,8 @@ class SnnMergeVerifier(Verifier):
         # that something failed. These say which stage, and they are the first
         # thing to read when the simulator exits nonzero.
         counts = [(n, self.u32(n)) for n in
-                  ('err_lif', 'err_csr', 'err_idcs', 'err_idcs_b', 'err_ptrs',
-                   'err_vpacked', 'err_res')]
+                  ('err_conv', 'err_bn', 'err_lif', 'err_csr', 'err_idcs',
+                   'err_idcs_b', 'err_ptrs', 'err_vpacked', 'err_res')]
         if any(c for _, c in counts):
             print('in-binary mismatches: '
                   + ', '.join(f'{n}={c}' for n, c in counts if c))
@@ -94,10 +108,11 @@ class SnnMergeVerifier(Verifier):
 
         ptrs = self.get_output_from_symbol('res_a_ptrs', 'uint32_t')
         rowlen = np.diff(ptrs)
+        conv, bn = self.u32('cycle_conv_max'), self.u32('cycle_bn_max')
         lif, csr = self.u32('cycle_lif_max'), self.u32('cycle_csr')
         scale = self.u32('cycle_scale')
         pack, spmm = self.u32('cycle_pack_max'), self.u32('cycle_spmm_max')
-        total = lif + csr + scale + pack + spmm
+        total = conv + bn + lif + csr + scale + pack + spmm
 
         print()
         print(f"LIF:  spike rate k {np.count_nonzero(k) / k.size:.4f}, "
@@ -108,6 +123,8 @@ class SnnMergeVerifier(Verifier):
         print()
         print(f"{'stage':34s} {'cycles':>8s} {'% total':>8s}")
         for label, c, extra in (
+            ('A      conv x2, slowest worker', conv, 'sites split 8 ways'),
+            ('B      BN x2, slowest worker',   bn,   'channels split 8 ways'),
             ('0a+0b  LIF x2, slowest worker', lif,  f"{self.u32('busy_lif')} workers"),
             ('1      K^T -> CSR, 1 core',     csr,  'single-core, fp64 (K cannot pack)'),
             ('1a     scale idcs by row words', scale, 'single-core, O(nnz) integer'),
@@ -117,8 +134,9 @@ class SnnMergeVerifier(Verifier):
             print(f"{label:34s} {c:8d} {100.0 * c / total:7.1f}%   {extra}")
         print(f"{'total (sum of stage maxima)':34s} {total:8d}")
         print()
-        print("Data movement: 2 DMA in (x_k, x_v), 1 DMA out. The LIF -> K join")
-        print("is a reinterpretation of the same buffer, so it moves nothing.")
+        print("Data movement: one load (W x2, kappa/lambda x2, and a single copy")
+        print("of x_for_qkv, which both convs read), one store. conv -> BN -> LIF")
+        print("-> K all share one buffer per branch: the joins move nothing.")
         return retcode
 
 

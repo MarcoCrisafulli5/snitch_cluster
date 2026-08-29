@@ -10,6 +10,13 @@ $(APP)_INCDIRS   += $(SN_ROOT)/sw/kernels/sla/lif/src
 # snn.h likewise: the inner-product product form is sla/snn's own kernels swept
 # over every column word of V, not a copy of them (snn_merge.h).
 $(APP)_INCDIRS   += $(SN_ROOT)/sw/kernels/sla/snn/src
+# bn.h likewise, and unmodified: the BatchNorm stage is sla/bn's kernel, and it
+# reads SITES / CWORDS / CWORDS_PER_CORE / UNROLL / SIMD_COLS / LANE_T from
+# *this* app's data.h. The conv is the one kernel not shared -- cout = 96 makes
+# a W row 768 B, and conv1x1.h turns an index into a row address with a single
+# slli, which needs a power-of-two row. snn_merge.h carries a byte-offset-index
+# variant instead; snn_merge.h says why.
+$(APP)_INCDIRS   += $(SN_ROOT)/sw/kernels/sla/bn/src
 
 # No variant knob here: `plain_c` in data/params.json picks the streamed
 # kernels or their plain-C references, and datagen.py emits SM_KERNEL for

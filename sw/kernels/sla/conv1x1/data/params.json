@@ -1,0 +1,17 @@
+{
+    "kernel": "simd",
+    "mode": "fp16x4",
+
+    "cin": 768,
+    "cout": 64,
+    "sites": 8,
+
+    "density": 0.3711,
+    "seed": 0,
+
+    "num_workers": 8,
+
+    "empty_sites": 1,
+
+    "section": ".data"
+}

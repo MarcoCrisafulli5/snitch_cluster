@@ -640,3 +640,138 @@ static inline void sm_spmm_innerp_fp16x4(
         (double *)0, (uint16_t *)a_idcs_b, (uint32_t *)a_ptrs + r0, r1 - r0,
         (double *)b, 0, words, res + (uint32_t)r0 * words, words);
 }
+
+// ---------------------------------------------------------------------------
+//  Stage A: the 1x1 convolution, one weight matrix per branch
+// ---------------------------------------------------------------------------
+//
+//     out[site][cout] = sum over cin of x[site][cin] * W[cin][cout]
+//
+// x_for_qkv is binary, so the multiply vanishes and the conv is a sum of the
+// weight rows the active input channels select -- sla/conv1x1's kernel, and
+// sla/snn's fadd-only idiom before it. W is stored cin-major so one active
+// channel selects one contiguous COUT-long row.
+//
+// **Why this is not conv1x1.h.** That kernel turns a channel index into a row
+// address with a single `slli`, which needs a W row to be a power-of-two number
+// of bytes; its datagen enforces it and refuses this shape. Here cout is
+// head_dim = 96, so a row is 768 B in fp64 (384 in fp32x2, 192 in fp16x4) --
+// never a power of two, in any lane width. Rather than pad the row to 1024 B
+// and pay 33% on the buffer that already sets the cin ceiling, the index list
+// arrives **pre-scaled to byte offsets** and the shift disappears: `add` alone
+// forms the address. That is the same trick a_idcs_b plays for the product's
+// indirect SSR above -- put the stride in the index, where it costs nothing,
+// rather than in the address arithmetic, where it costs an instruction per
+// nonzero. datagen.py's csr_rows() builds the offsets and ROW_BYTES is the
+// scale, asserted against COUT_WORDS in main.c so the two cannot drift.
+//
+// Registers, as conv1x1.h documents them: fs0..fs7 are the ACC_WORDS
+// accumulators, live across the whole row loop; ft3..ft10 take the loaded
+// weight words; t0 is the row address, t1 the index cursor, t2 the row counter.
+// ft0..ft2 are left alone -- this kernel arms no streams, but staying off the
+// SSR-mapped registers keeps it composable with a stage that does. Loads issue
+// as a block before the adds so the dependency distance is ACC_WORDS.
+//
+// The accumulators live in registers for the whole row loop, so cout is swept
+// in NTILES passes and each pass re-reads the site's index list. That is the
+// price of register accumulators, and it is why ACC_WORDS wants to be as large
+// as the register file allows.
+//
+// Empty sites must still emit zeros and must not enter the row loop: it is
+// bottom-tested, so z = 0 wraps the counter into 2^32 iterations. datagen.py
+// forces site 0 empty precisely so that guard is exercised on every run.
+
+// Zero one output tile, for a site with no active input channels.
+static inline void sm_conv_zero_tile(double * const ot) {
+    for (uint32_t k = 0; k < ACC_WORDS; ++k) ot[k] = 0.0;
+}
+
+static void __attribute__((noinline)) sm_conv1x1_fp64(
+    const double * const   w,
+    const uint32_t * const idx,     // byte offsets into w, not channel indices
+    const uint32_t * const ptr,
+    double * const         out,
+    uint32_t const         sites
+) {
+    for (uint32_t s = 0; s < sites; ++s) {
+        uint32_t const beg = ptr[s];
+        uint32_t const z   = ptr[s + 1] - beg;
+
+        for (uint32_t t = 0; t < NTILES; ++t) {
+            double * const ot = out + s * COUT_WORDS + t * ACC_WORDS;
+            if (!z) { sm_conv_zero_tile(ot); continue; }
+
+            asm volatile (
+                // fcvt.d.w from x0 is an all-zero word, +0.0 in every format
+                "fcvt.d.w  fs0, zero            \n"
+                "fcvt.d.w  fs1, zero            \n"
+                "fcvt.d.w  fs2, zero            \n"
+                "fcvt.d.w  fs3, zero            \n"
+                "fcvt.d.w  fs4, zero            \n"
+                "fcvt.d.w  fs5, zero            \n"
+                "fcvt.d.w  fs6, zero            \n"
+                "fcvt.d.w  fs7, zero            \n"
+                "mv        t1, %[idx]           \n"
+                "mv        t2, %[z]             \n"
+
+            "1:  lw        t0, 0(t1)            \n"     // byte offset of W[ci]
+                "addi      t1, t1, 4            \n"
+                "add       t0, %[w], t0         \n"     // &W[ci][tile]
+                "fld       ft3,  0(t0)          \n"
+                "fld       ft4,  8(t0)          \n"
+                "fld       ft5,  16(t0)         \n"
+                "fld       ft6,  24(t0)         \n"
+                "fld       ft7,  32(t0)         \n"
+                "fld       ft8,  40(t0)         \n"
+                "fld       ft9,  48(t0)         \n"
+                "fld       ft10, 56(t0)         \n"
+                "fadd.d    fs0, fs0, ft3        \n"
+                "fadd.d    fs1, fs1, ft4        \n"
+                "fadd.d    fs2, fs2, ft5        \n"
+                "fadd.d    fs3, fs3, ft6        \n"
+                "fadd.d    fs4, fs4, ft7        \n"
+                "fadd.d    fs5, fs5, ft8        \n"
+                "fadd.d    fs6, fs6, ft9        \n"
+                "fadd.d    fs7, fs7, ft10       \n"
+                "addi      t2, t2, -1           \n"
+                "bnez      t2, 1b               \n"
+
+                "fsd       fs0, 0(%[ot])        \n"
+                "fsd       fs1, 8(%[ot])        \n"
+                "fsd       fs2, 16(%[ot])       \n"
+                "fsd       fs3, 24(%[ot])       \n"
+                "fsd       fs4, 32(%[ot])       \n"
+                "fsd       fs5, 40(%[ot])       \n"
+                "fsd       fs6, 48(%[ot])       \n"
+                "fsd       fs7, 56(%[ot])       \n"
+                :
+                :   [w]"r"(w + t * ACC_WORDS), [idx]"r"(idx + beg),
+                    [z]"r"(z), [ot]"r"(ot)
+                :   "memory", "t0", "t1", "t2",
+                    "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10",
+                    "fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7"
+            );
+        }
+    }
+}
+
+// The plain-C reference. It does not tile -- it walks cout contiguously --
+// because tiling changes no element's summation order, so both orders must
+// produce the identical golden and the difference is a free check on the
+// tiling arithmetic.
+static void __attribute__((noinline)) sm_conv1x1_c(
+    const double * const   w,
+    const uint32_t * const idx,
+    const uint32_t * const ptr,
+    double * const         out,
+    uint32_t const         sites
+) {
+    for (uint32_t s = 0; s < sites; ++s) {
+        double * const dst = out + s * COUT_WORDS;
+        for (uint32_t c = 0; c < COUT; ++c) dst[c] = 0.0;
+        for (uint32_t i = ptr[s]; i < ptr[s + 1]; ++i) {
+            const double * const row = w + idx[i] / sizeof(double);
+            for (uint32_t c = 0; c < COUT; ++c) dst[c] = dst[c] + row[c];
+        }
+    }
+}
