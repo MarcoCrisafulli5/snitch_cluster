@@ -2450,12 +2450,18 @@ static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd_
         "beq        t6, %[c2], 2f       \n"
         "beq        t6, %[c3], 3f       \n"
 
-        // Computes on ft3..ft7 (5 regs)
+        // Computes on ft3..ft7 (5 regs). Stagger mask is 0b0101 = rd (bit 0) +
+        // rs2 (bit 2), the accumulator of a 3-operand vfadd. NOT 0b1001 as the
+        // fmadd kernels use: snitch_sequencer.sv:652-655 maps bit 3 to bits
+        // [31:27], which is rs3 only on an R4-type. On vfadd those are opcode
+        // bits, so 0b1001 corrupted the instruction on every iteration with
+        // stagger_cnt != 0 -- invisible until a CSR row was long enough to make
+        // this frep run more than once. See PLAN.md S0.
         "frep.o     %[c2], 1, 3, 0b001  \n"
         "vfadd.h    ft5, ft1, ft8    \n"
         "beq        t6, %[c4], 4f       \n"
         "addi       t6, t6, -5          \n"
-        "frep.o     t6, 1, 4, 0b1001    \n"
+        "frep.o     t6, 1, 4, 0b0101    \n"
         "vfadd.h    ft3, ft1, ft3       \n"
         SLA_VREDUCE_FT3_5_16(ft4)           // these macros need vfadd.h too, see note
 
@@ -2545,7 +2551,7 @@ static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd_
         "vfadd.s    ft5, ft1, ft8    \n"
         "beq        t6, %[c4], 4f       \n"
         "addi       t6, t6, -5          \n"
-        "frep.o     t6, 1, 4, 0b1001    \n"
+        "frep.o     t6, 1, 4, 0b0101    \n"
         "vfadd.s    ft3, ft1, ft3       \n"
         SLA_VREDUCE_FT3_5(ft4)           // these macros need vfadd.s too, see note
 
@@ -2638,7 +2644,7 @@ static __attribute__((always_inline)) void __sla_inl_issr_sm16_dv_innerp_d_fadd(
         "fadd.d    ft5, ft1, %[f0]\n"
         "beq        t6, %[c4], 4f       \n"     // a_ptrs[r+1] == a_ptrs[r] + 1 --> 4 elems
         "addi       t6, t6, -5          \n"
-        "frep.o     t6, 1, 4, 0b1001    \n"
+        "frep.o     t6, 1, 4, 0b0101    \n"
         "fadd.d    ft3, ft1, ft3  \n"
         SLA_REDUCE_FT3_5(ft4)
 
