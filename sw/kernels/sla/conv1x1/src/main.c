@@ -7,24 +7,19 @@
 // with x binary, so it is a sum of the weight rows the active channels select.
 // The maths, the layout and the register budget are in conv1x1.h.
 //
-// Parallelisation: every site is independent -- it reads a disjoint slice of
-// the index list and writes a disjoint row of the output -- so the work splits
-// over sites with no communication and no barriers inside the kernel. W is
-// shared read-only; the cores index it by different, effectively scattered
-// channel lists, so the accesses do not line up on one bank the way a shared
-// coefficient table would (notes/snitch-platform.md).
+// This file is a small pipeline, not a single kernel:
 //
-// Shape: this is a *tile* of the deployment conv, not the whole thing. cin is
-// the real 768 because it sets the accumulation depth; cout and sites are
-// scaled down because one full 224px conv is 5.36 M cycles ~ 2.5 h of
-// Verilator. The kernel is measured as a rate and extrapolated -- see
-// notes/build-run-measure.md and PLAN.md C2.
+//     conv  ->  [BN, if fused]  ->  [compact to CSR, if out_format=csr]
 //
-// Everything below is derived from data.h, i.e. from data/params.json, so the
-// binary cannot disagree with the data it was built against. That includes
-// *which kernel runs*: `kernel` and `mode` in params.json pick it, datagen.py
-// validates the pair and emits CONV_KERNEL, and the block below is the only
-// conditional in this file. There is no -D flag to get out of step with.
+// The conv stage is one of two engines -- `indir` (explicit slli/add/fld) or
+// `innerp` (sla/snn's fadd_simd inner-product kernel) selected by
+// CONV_KERNEL, which datagen.py resolves from `kernel` x `mode` x `engine` in
+// params.json. That selection block is the only variant conditional here; the
+// BN and compaction stages are gated by CONV_FUSE_BN / CONV_OUT_CSR, which are
+// datagen-emitted 0/1 pipeline-shape constants, not kernel choices (the same
+// structure sla/snn_merge uses). 
+
+
 
 #include "snrt.h"
 #include "stddef.h"
@@ -33,49 +28,122 @@
 #include "data.h"
 #include "conv1x1.h"
 
-// Every kernel takes (w, idx, ptr, out, sites) with out and ptr already offset
-// to this core's first site
+#if CONV_FUSE_BN
+#include "bn.h"          // sla/bn/src, on the include path via app.mk
+#endif
+
+// -- the one selection block: bind the conv engine to KTYPE + its index array
 #if   CONV_KERNEL == CONV_KERNEL_PLAIN_C
-    #define KTYPE conv1x1_c
+    #define KTYPE      conv1x1_c
+    #define KIDX       __tcdm.idx
+    #define MODE_NAME  "plain C"
 #elif CONV_KERNEL == CONV_KERNEL_FP64
-    #define KTYPE conv1x1_fp64
+    #define KTYPE      conv1x1_fp64
+    #define KIDX       __tcdm.idx
+    #define MODE_NAME  "indir fp64"
 #elif CONV_KERNEL == CONV_KERNEL_FP32X2
-    #define KTYPE conv1x1_fp32x2
+    #define KTYPE      conv1x1_fp32x2
+    #define KIDX       __tcdm.idx
+    #define MODE_NAME  "indir fp32x2"
 #elif CONV_KERNEL == CONV_KERNEL_FP16X4
-    #define KTYPE conv1x1_fp16x4
+    #define KTYPE      conv1x1_fp16x4
+    #define KIDX       __tcdm.idx
+    #define MODE_NAME  "indir fp16x4"
+#elif CONV_KERNEL == CONV_KERNEL_INNERP_FP64
+    #define KTYPE      conv1x1_innerp_fp64
+    #define KIDX       __tcdm.idx_b
+    #define MODE_NAME  "innerp fp64"
+#elif CONV_KERNEL == CONV_KERNEL_INNERP_FP32X2
+    #define KTYPE      conv1x1_innerp_fp32x2
+    #define KIDX       __tcdm.idx_b
+    #define MODE_NAME  "innerp fp32x2"
+#elif CONV_KERNEL == CONV_KERNEL_INNERP_FP16X4
+    #define KTYPE      conv1x1_innerp_fp16x4
+    #define KIDX       __tcdm.idx_b
+    #define MODE_NAME  "innerp fp16x4"
 #else
-    #error "CONV_KERNEL is not one of the values data.h defines -- check `kernel` and `mode` in data/params.json"
+    #error "CONV_KERNEL is not one of the values data.h defines -- check `kernel`, `mode` and `engine` in data/params.json"
+#endif
+
+// BTYPE is the fused BatchNorm, selected by lane width alone
+#if CONV_FUSE_BN
+#if   CONV_BN == CONV_BN_FP64
+    #define BTYPE bn_csr_apply_fp64
+#elif CONV_BN == CONV_BN_FP32X2
+    #define BTYPE bn_csr_apply_fp32x2
+#elif CONV_BN == CONV_BN_FP16X4
+    #define BTYPE bn_csr_apply_fp16x4
+#else
+    #error "CONV_BN is not one of the values data.h defines -- check `mode`"
+#endif
 #endif
 
 typedef LANE_T lane_t;
 
 static_assert(sizeof(lane_t) * SIMD_COLS == sizeof(double),
               "SIMD_COLS lanes of lane_t must exactly fill one 64-bit word");
+static_assert(SITES_PER_CORE * NUM_WORKERS == SITES, "site split must be exact");
+#if CONV_ENGINE == CONV_ENGINE_INDIR
 static_assert(COUT_WORDS * SIMD_COLS == COUT, "COUT_WORDS must tile COUT");
 static_assert(NTILES * ACC_WORDS == COUT_WORDS,
               "cout tiles must cover the row exactly -- see datagen.py");
-static_assert(SITES_PER_CORE * NUM_WORKERS == SITES, "site split must be exact");
-// The kernel turns a channel index into a row address with one shift.
+// The `indir` kernel turns a channel index into a row address with one shift.
 static_assert((1u << ROW_SHIFT) == COUT_WORDS * 8,
               "ROW_SHIFT must be log2 of the W row size in bytes");
+#else
+// `innerp` carries the W-row stride in the index; datagen.py checks the uint16
+// bound. The shift is unused.
+static_assert((uint32_t)(CIN - 1) * COUT_WORDS <= 0xFFFFu,
+              "scaled index (channel*COUT_WORDS) must fit uint16 -- PLAN.md S3");
+#endif
 
 #define DMA_CORE NUM_WORKERS
 
-// Raw kernel output: packed 64-bit words, reinterpreted as lane_t on verify.
+// Raw dense kernel output: packed 64-bit words, reinterpreted as lane_t on
+// verify. Always produced; the CSR output (when requested) is compacted from it.
 double __attribute__((section(".data"))) res_vals[RES_WORDS];
 
-// Kernel-only cycle count of worker 0, readable from the ELF after a run.
-uint32_t __attribute__((section(".data"))) cycle_count;
+#if CONV_OUT_CSR
+// Row-sparse container: <= SITES non-empty rows of COUT values each.
+double   __attribute__((section(".data"))) res_csr_vals[CSR_WORDS];
+uint16_t __attribute__((section(".data"))) res_csr_idcs[TOTAL];
+uint32_t __attribute__((section(".data"))) res_csr_ptrs[SITES + 1];
+uint32_t __attribute__((section(".data"))) res_csr_nnz;
+#endif
 
-// W dominates: at the deployment shape it is 1152 kB against a 112 kB heap,
-// which is the whole reason this kernel streams rather than resides. At this
-// tile shape it still fits, so C2.1 holds it whole and C2.3 introduces the
-// double-buffered stream.
+// Per-stage cycle counts of worker 0 (core 0 for the single-core stages).
+uint32_t __attribute__((section(".data"))) cycle_count;    // the conv itself
+uint32_t __attribute__((section(".data"))) cycle_compact;  // CSR compaction
+uint32_t __attribute__((section(".data"))) cycle_bn;       // fused CSR BN
+
+// The conv splits over sites and CSR rows have unequal length, so worker 0's
+// window is not the kernel's cost. 
+// cycle_max is the slowest worker
+// cycle_min is the fastest worker
+uint32_t __attribute__((section(".data"))) cycle_max;
+uint32_t __attribute__((section(".data"))) cycle_min;
+
 typedef struct {
     double   w[W_WORDS];
     double   out[RES_WORDS];
+#if CONV_ENGINE == CONV_ENGINE_INNERP
+    // Pre-scaled by datagen; the unscaled uint32 index is never loaded.
+    uint16_t idx_b[NNZ];
+#else
     uint32_t idx[NNZ];
+#endif
     uint32_t ptr[SITES + 1];
+    uint32_t cycles[NUM_WORKERS];   // each worker's own kernel window
+#if CONV_FUSE_BN
+    double   kl[2 * OUT_WORDS];     // interleaved kappa/lambda, from datagen
+#endif
+#if CONV_OUT_CSR
+    // CSR_WORDS, not TOTAL: the container holds TOTAL *lanes*, which is
+    // TOTAL/SIMD_COLS 64-bit words. See datagen.py.
+    double   csr_vals[CSR_WORDS];
+    uint16_t csr_idcs[TOTAL];
+    uint32_t csr_ptrs[SITES + 1];
+#endif
 } tcdm_t;
 
 tcdm_t __tcdm __attribute__((section(".tcdm")));
@@ -83,55 +151,122 @@ tcdm_t __tcdm __attribute__((section(".tcdm")));
 static_assert(sizeof(tcdm_t) <= 112 * 1024, "TCDM heap overflow (112 KiB usable)");
 
 // The golden sums the same rows in the same order in the lane dtype, so this is
-// equality, not a tolerance check.
-// main()'s return value becomes the process exit code, which is only 8 bits
-// wide -- so a raw count of TOTAL = TOTAL elements can alias to 0 and read as a
-// pass. (The conv-empty mutation surfaced 448 errors as exit 192.) Clamp to 255
-// so "nonzero means failure" actually holds; verify.py reports the real
-// mismatch count from simulation memory.
-static inline uint32_t verify_out(uint32_t coreid, uint32_t num_cores) {
+// equality, not a tolerance check. main()'s return value is the 8-bit exit code
+static inline uint32_t verify_dense(void) {
     lane_t const * const got = (lane_t const *)res_vals;
+    lane_t const * const exp = (lane_t const *)golden_out;
     uint32_t errs = 0;
-    for (uint32_t i = coreid; i < TOTAL; i += num_cores)
-        if ((double)got[i] != (double)golden_out[i]) ++errs;
+    for (uint32_t i = 0; i < TOTAL; ++i)
+        if ((double)got[i] != (double)exp[i]) ++errs;
     return errs > 255u ? 255u : errs;
 }
+
+#if CONV_OUT_CSR
+static inline uint32_t verify_csr(void) {
+    lane_t const * const got = (lane_t const *)res_csr_vals;
+    lane_t const * const exp = (lane_t const *)golden_csr_vals;
+    uint32_t errs = 0;
+    if (res_csr_nnz != OUT_NNZ) ++errs;
+    for (uint32_t i = 0; i < OUT_NNZ; ++i) {
+        if ((double)got[i] != (double)exp[i]) ++errs;
+        if (res_csr_idcs[i] != golden_csr_idcs[i]) ++errs;
+    }
+    for (uint32_t s = 0; s <= SITES; ++s)
+        if (res_csr_ptrs[s] != golden_csr_ptrs[s]) ++errs;
+    return errs > 255u ? 255u : errs;
+}
+#endif
 
 int main() {
     uint32_t coreid = snrt_cluster_core_idx();
 
     if (coreid == DMA_CORE) {
         snrt_dma_start_1d(__tcdm.w,   w_vals,   sizeof(w_vals),   0);
-        snrt_dma_start_1d(__tcdm.idx, idx_vals, sizeof(idx_vals), 0);
+#if CONV_ENGINE == CONV_ENGINE_INNERP
+        snrt_dma_start_1d(__tcdm.idx_b, idx_b_vals, sizeof(idx_b_vals), 0);
+#else
+        snrt_dma_start_1d(__tcdm.idx,   idx_vals,   sizeof(idx_vals),   0);
+#endif
         snrt_dma_start_1d(__tcdm.ptr, ptr_vals, sizeof(ptr_vals), 0);
+#if CONV_FUSE_BN
+        snrt_dma_start_1d(__tcdm.kl, kl_vals, sizeof(kl_vals), 0);
+#endif
         snrt_dma_wait_all(0);
     }
     snrt_cluster_hw_barrier();          // weights and index structure in TCDM
 
     volatile uint32_t cycles = __rt_get_timer();
     if (coreid < NUM_WORKERS) {
-        // A contiguous run of sites. ptr is offset with it, so the kernel's
-        // ptr[0] is this core's first row pointer -- and since ptr holds
-        // absolute offsets into idx, idx itself is passed unoffset.
         KTYPE(__tcdm.w,
-              __tcdm.idx,
+              KIDX,
               __tcdm.ptr + coreid * SITES_PER_CORE,
               __tcdm.out + coreid * SITES_PER_CORE * COUT_WORDS,
               SITES_PER_CORE);
     }
     cycles = __rt_get_timer() - cycles;
+    if (coreid < NUM_WORKERS) __tcdm.cycles[coreid] = cycles;
     __rt_fpu_fence_full();
     snrt_cluster_hw_barrier();          // convolution complete
 
+    // The dense scratch is always DMA'd out and checked against golden_out
+    // golden_out is the pre-BN reference and golden_csr_vals is post-BN.
     if (coreid == DMA_CORE) {
         snrt_dma_start_1d(res_vals, __tcdm.out, sizeof(res_vals), 0);
         snrt_dma_wait_all(0);
     }
-    snrt_cluster_hw_barrier();          // results visible in L3
+    snrt_cluster_hw_barrier();
+
+#if CONV_OUT_CSR
+    // Both stages below are single-core (out_ptrs is a running total) and represent a 
+    // pipeline stage necessary in order to adopt the csr format downstream.
+    if (coreid == 0) {
+        volatile uint32_t t = __rt_get_timer();
+        res_csr_nnz = conv_compact_csr(__tcdm.out, __tcdm.ptr,
+                                       __tcdm.csr_vals, __tcdm.csr_idcs,
+                                       __tcdm.csr_ptrs, SITES);
+        __rt_fpu_fence_full();
+        cycle_compact = __rt_get_timer() - t;
+    }
+    // The compaction stores fp16 through the FPU; the stores must retire
+    // before anything else reads the buffer.
+    __rt_fpu_fence_full();
+    snrt_cluster_hw_barrier();
+
+#if CONV_FUSE_BN
+    // Pattern-preserving CSR BatchNorm, in place, over all eight workers.
+    volatile uint32_t t_bn = __rt_get_timer();
+    if (coreid < NUM_WORKERS) {
+        uint32_t const off = coreid * OUT_WORDS_PER_CORE;
+        BTYPE(__tcdm.csr_vals + off, __tcdm.csr_vals + off,
+              __tcdm.kl + 2 * off, OUT_WORDS_PER_CORE);
+    }
+    t_bn = __rt_get_timer() - t_bn;
+    __rt_fpu_fence_full();
+    if (coreid == 0) cycle_bn = t_bn;
+    snrt_cluster_hw_barrier();
+#endif
+    if (coreid == DMA_CORE) {
+        snrt_dma_start_1d(res_csr_vals, __tcdm.csr_vals, sizeof(res_csr_vals), 0);
+        snrt_dma_start_1d(res_csr_idcs, __tcdm.csr_idcs, sizeof(res_csr_idcs), 0);
+        snrt_dma_start_1d(res_csr_ptrs, __tcdm.csr_ptrs, sizeof(res_csr_ptrs), 0);
+        snrt_dma_wait_all(0);
+    }
+    snrt_cluster_hw_barrier();
+#endif
 
     if (coreid == 0) {
         cycle_count = cycles;
-        return verify_out(0, 1);
+        cycle_max = 0;
+        cycle_min = 0xFFFFFFFFu;
+        for (uint32_t c = 0; c < NUM_WORKERS; ++c) {
+            if (__tcdm.cycles[c] > cycle_max) cycle_max = __tcdm.cycles[c];
+            if (__tcdm.cycles[c] < cycle_min) cycle_min = __tcdm.cycles[c];
+        }
+        uint32_t errs = verify_dense();
+#if CONV_OUT_CSR
+        errs += verify_csr();
+#endif
+        return errs > 255u ? 255u : errs;
     }
     return 0;
 }

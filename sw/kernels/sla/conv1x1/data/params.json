@@ -1,17 +1,16 @@
 {
     "kernel": "simd",
-    "mode": "fp16x4",
-
-    "cin": 768,
-    "cout": 64,
+    "mode": "fp32x2",
+    "engine": "innerp",
+    "layout": "linear",
+    "fuse_bn": false,
+    "conv_bias": false,
+    "cin": 256,
+    "cout": 32,
     "sites": 8,
-
-    "density": 0.3711,
+    "density": 1.0,
     "seed": 0,
-
     "num_workers": 8,
-
-    "empty_sites": 1,
-
+    "empty_sites": 0,
     "section": ".data"
 }

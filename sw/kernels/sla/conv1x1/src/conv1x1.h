@@ -11,71 +11,17 @@
 //
 //     out[site] = sum over ci in active(site) of W[ci]
 //
-// That is why W is stored cin-major -- one active channel selects one
-// contiguous COUT-long row. The ancestor is sla/snn's fadd-only indirect form,
-// not dnn/conv2d (which is a real 3x3 spatial convolution).
-//
-// ---------------------------------------------------------------------------
-//  Why explicit indirection rather than an indirect SSR
-// ---------------------------------------------------------------------------
-// The address sequence this kernel wants is "for each index, ACC_WORDS
-// *consecutive* words" -- an affine run nested inside an indirect dimension.
-// Snitch's indirect SSR puts the indirection on dim0, and whether an affine
-// dim0 can nest inside an indirect dim1 is not something the runtime headers
-// state. Rather than guess at RTL semantics, this kernel does what snn.h's
-// SLA_INDIR_* macros do: compute the row address with slli/add and load with
-// fld. Correct and slow first (PLAN.md C2.1); the SSR form is C2.2 and should
-// be measured against this, not assumed to beat it.
-//
-// The cost of that choice is visible and worth stating: the row body is
-// ACC_WORDS loads + ACC_WORDS adds + 3 integer ops, so at ACC_WORDS = 8 the FPU
-// issues on 8 of 19 instructions. Raising ACC_WORDS improves the ratio and
-// costs registers; it is the first knob to turn.
-//
-// ---------------------------------------------------------------------------
-//  Tiling
-// ---------------------------------------------------------------------------
-// The accumulators live in registers for the whole row loop, so the output tile
-// is ACC_WORDS words wide and cout is swept in NTILES passes. Each pass re-reads
-// the site's index list -- that is the price of keeping accumulators in
-// registers, and it is why ACC_WORDS wants to be as large as the register file
-// allows.
-//
-// A channel index becomes a row address with one shift, so a W row must be a
-// power-of-two number of bytes; datagen.py enforces it and says which knob to
-// turn if it is not.
-//
-// ---------------------------------------------------------------------------
-//  Register budget (the three assembly kernels)
-// ---------------------------------------------------------------------------
-// fs0..fs7    the ACC_WORDS accumulators, live across the whole row loop
-// ft3..ft10   the ACC_WORDS loaded weight words
-// t0          row address    t1  index cursor    t2  row counter
-// ft0..ft2 are left alone: they are the SSR-mapped registers, and although this
-// kernel arms no streams, staying off them keeps it composable with one that
-// does.
-//
-// Loads are issued as a block before the adds so the dependency distance is
-// ACC_WORDS and the load latency is covered.
-//
-// ---------------------------------------------------------------------------
-//  The empty site
-// ---------------------------------------------------------------------------
-// A site with no active channel must still emit zeros, and it must not enter
-// the row loop: the loop is bottom-tested, so z = 0 would wrap the counter and
-// run for 2^32 iterations. It is handled in C, before the assembly. At the
-// measured 37% density an empty site is vanishingly unlikely, which is exactly
-// why datagen.py forces `empty_sites` of them -- an untested guard is not a
-// guard.
+
 
 #pragma once
 
 #include <stdint.h>
 #include "runtime.h"
+#include "snn.h"      // sla/snn/src, on the include path via app.mk
 
 // Every kernel takes (w, idx, ptr, out, sites) with `out` already offset to
 // this core's first site and `ptr` to its first row pointer. `w` is the whole
-// weight matrix -- rows are selected by index, so it cannot be sliced.
+// weight matrix - rows are selected by index, so it cannot be sliced.
 
 // Zero one output tile, for a site with no active input channels.
 static inline void conv1x1_zero_tile(double * const ot) {
@@ -85,9 +31,6 @@ static inline void conv1x1_zero_tile(double * const ot) {
 // ---------------------------------------------------------------------------
 //  4x __fp16
 // ---------------------------------------------------------------------------
-// fcvt.d.w from x0 gives an all-zero 64-bit word, which is +0.0 in every IEEE
-// format -- so the same instruction zeroes the accumulators whatever the lane
-// dtype. That is why the three kernels below differ only in the vfadd suffix.
 static void __attribute__((noinline)) conv1x1_fp16x4(
     const double * const   w,
     const uint32_t * const idx,
@@ -307,13 +250,7 @@ static void __attribute__((noinline)) conv1x1_fp64(
 // ---------------------------------------------------------------------------
 //  Plain C reference
 // ---------------------------------------------------------------------------
-// The same sum written the obvious way. Kept for debugging and to measure what
-// the assembly buys. It accumulates one whole row at a time in ascending index
-// order -- the same order as the assembly and as datagen.py's golden -- because
-// fp16 addition is not associative and any other order disagrees in the last
-// ULP.
-//
-// Note it does *not* tile: it walks cout contiguously. Tiling changes no
+// The same sum written the obvious way. DOes not use Tiling, Tiling changes no
 // element's summation order, so both orders produce the identical golden, and
 // that is worth having as an independent check on the tiling arithmetic.
 static void __attribute__((noinline)) conv1x1_c(
@@ -335,4 +272,115 @@ static void __attribute__((noinline)) conv1x1_c(
                 dst[c] = (LANE_T)(dst[c] + row[c]);
         }
     }
+}
+
+// ===========================================================================
+//  The inner-product engine: sla/snn's fadd_simd kernels, unmodified
+// ===========================================================================
+//
+// The conv is CSR(x) @ dense(W): x is [sites, cin] binary, W is [cin, cout]
+// cin-major, out is [sites, cout]. Mapping onto __sla_inl_issr_sm16_dv_*:
+//   a_rows     = sites          a_ptrs = ptr (absolute offsets into idx_b)
+//   b_vals     = W              res    = out_dense, res_stride = COUT_WORDS
+//   a_idcs     = idx_b          -- see conv_scale_idcs
+//   a_vals     unused           -- x is binary, so every term is fadd-only,
+//                                  exactly as in sla/snn (a_vals never read)
+
+// -- column-word sweeps: snn_merge.h's _dm_ wrappers, local copies -----------
+static inline void conv_dm_fp16x4(
+    uint16_t * a_idcs, uint32_t * a_ptrs, uint32_t a_rows,
+    double * b_vals, uint32_t b_cols_words, double * res, uint32_t res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd_simd16(
+            (double *)0, a_idcs, a_ptrs, a_rows,
+            b_vals + w, 0, res + w, res_stride);
+}
+static inline void conv_dm_fp32x2(
+    uint16_t * a_idcs, uint32_t * a_ptrs, uint32_t a_rows,
+    double * b_vals, uint32_t b_cols_words, double * res, uint32_t res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd_simd32(
+            (double *)0, a_idcs, a_ptrs, a_rows,
+            b_vals + w, 0, res + w, res_stride);
+}
+static inline void conv_dm_fp64(
+    uint16_t * a_idcs, uint32_t * a_ptrs, uint32_t a_rows,
+    double * b_vals, uint32_t b_cols_words, double * res, uint32_t res_stride
+) {
+    for (uint32_t w = 0; w < b_cols_words; ++w)
+        __sla_inl_issr_sm16_dv_innerp_d_fadd(
+            (double *)0, a_idcs, a_ptrs, a_rows,
+            b_vals + w, 0, res + w, res_stride);
+}
+
+// -- the engine, one per lane width ----------------------------------------
+// Signature mirrors the `indir` kernels except idx is the uint16 scaled array.
+// out is this core's first output row; ptr this core's first row pointer;
+// idx_b is the whole scaled array
+static void __attribute__((noinline)) conv1x1_innerp_fp16x4(
+    const double * const   w,
+    const uint16_t * const idx_b,
+    const uint32_t * const ptr,
+    double * const         out,
+    uint32_t const         sites
+) {
+    conv_dm_fp16x4((uint16_t *)idx_b, (uint32_t *)ptr, sites,
+                   (double *)w, COUT_WORDS, out, COUT_WORDS);
+}
+static void __attribute__((noinline)) conv1x1_innerp_fp32x2(
+    const double * const   w,
+    const uint16_t * const idx_b,
+    const uint32_t * const ptr,
+    double * const         out,
+    uint32_t const         sites
+) {
+    conv_dm_fp32x2((uint16_t *)idx_b, (uint32_t *)ptr, sites,
+                   (double *)w, COUT_WORDS, out, COUT_WORDS);
+}
+static void __attribute__((noinline)) conv1x1_innerp_fp64(
+    const double * const   w,
+    const uint16_t * const idx_b,
+    const uint32_t * const ptr,
+    double * const         out,
+    uint32_t const         sites
+) {
+    conv_dm_fp64((uint16_t *)idx_b, (uint32_t *)ptr, sites,
+                 (double *)w, COUT_WORDS, out, COUT_WORDS);
+}
+
+// ===========================================================================
+//  CSR-container output
+// ===========================================================================
+// The conv result is a dense sum of ~cin*density weight rows
+// "CSR out" here is a row-sparse *container*: 
+// a non-empty input site becomes one dense COUT-wide row (idcs 0..COUT-1); 
+// an empty input site becomes an empty CSR row.
+// It is a format bridge for a downstream fadd matmul that consumes CSR, and it
+// exercises the empty-site path. Single core: out_ptrs is a running total.
+static inline uint32_t conv_compact_csr(
+    const double * const   dense,
+    const uint32_t * const in_ptr,
+    double * const         out_vals,   // [SITES * COUT] worst case
+    uint16_t * const       out_idcs,
+    uint32_t * const       out_ptrs,   // [SITES + 1]
+    uint32_t const         sites
+) {
+    const LANE_T * const dl = (const LANE_T *)dense;
+    LANE_T * const       vl = (LANE_T *)out_vals;
+    uint32_t out = 0;
+    out_ptrs[0] = 0;
+    for (uint32_t s = 0; s < sites; ++s) {
+        if (in_ptr[s + 1] != in_ptr[s]) {
+            const LANE_T * const row = dl + (uint32_t)s * COUT_WORDS * SIMD_COLS;
+            for (uint32_t c = 0; c < COUT; ++c) {
+                vl[out]       = row[c];
+                out_idcs[out] = (uint16_t)c;
+                ++out;
+            }
+        }
+        out_ptrs[s + 1] = out;
+    }
+    return out;
 }
