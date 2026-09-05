@@ -36,22 +36,43 @@ class BNVerifier(Verifier):
     OUTPUT_UIDS = ['res_vals', 'cycle_count']
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
         with PARAMS.open() as f:
-            mode = json5.loads(f.read()).get('mode', 'fp16x4')
+            cfg = json5.loads(f.read())
+        self.cfg = cfg
+        mode = cfg.get('mode', 'fp16x4')
         if mode not in MODE_DTYPE:
             raise ValueError(f"unknown mode '{mode}' in {PARAMS}")
         self.dtype = MODE_DTYPE[mode]
+        self.layout = cfg.get('layout', 'dense')
+        if self.layout == 'csr':
+            self.OUTPUT_UIDS = ['res_vals', 'cycle_count', 'cycle_expand']
+        super().__init__(*args, **kwargs)
 
     def get_actual_results(self):
         return self.get_output_from_symbol('res_vals', self.dtype)
 
     def get_expected_results(self):
-        return self.get_input_from_symbol('golden_y', self.dtype)
+        uid = 'golden_y_vals' if self.layout == 'csr' else 'golden_y'
+        return self.get_input_from_symbol(uid, self.dtype)
 
     def check_results(self, *args):
-        cycles = self.get_output_from_symbol('cycle_count', 'uint32_t')[0]
-        print(f"cycle_count (worker 0, kernel only) = {cycles}")
+        cycles = int(self.get_output_from_symbol('cycle_count', 'uint32_t')[0])
+        if self.layout == 'csr':
+            exp = int(self.get_output_from_symbol('cycle_expand', 'uint32_t')[0])
+            src = self.cfg.get('kl_source', 'expand')
+            print(f"stage cycles: kappa/lambda expand = {exp}"
+                  f"{'  (host-sourced, not built)' if src == 'host' else ''}")
+            print(f"              affine map            = {cycles}")
+            print(f"              total                 = {cycles + exp}"
+                  f"   (layout=csr, kl_source={src})")
+        else:
+            print(f"cycle_count (worker 0, kernel only) = {cycles}  "
+                  f"(layout={self.layout})")
+        # For CSR the padded lanes past NNZ are scratch -- compare only the real
+        # nonzeros by trimming actual to the golden's length.
+        if self.layout == 'csr':
+            actual, expected = args[0], args[1]
+            args = (actual[:len(expected)], expected) + args[2:]
         return super().check_results(*args, atol=0)
 
 

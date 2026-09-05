@@ -1,6 +1,8 @@
 {
     "kernel": "simd",
     "mode": "fp16x4",
+    "layout": "csr",
+    "kl_source": "expand",
 
     "channels": 768,
     "sites": 16,
@@ -11,6 +13,7 @@
     "num_workers": 8,
     "unroll": 4,
 
+    "density": 0.4,
     "stimulus": "edge",
     "seed": 0,
     "input_scale": 1.0,
