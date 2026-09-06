@@ -5,86 +5,48 @@
 #
 # Generates data.h for the standalone BatchNorm-at-inference kernel.
 #
-# At inference BN is affine per channel, so the five trained tensors collapse to
-# two:
+# The five trained BN tensors collapse to two at inference:
 #     kappa[c]  = gamma[c] / sqrt(var[c] + eps)
 #     lambda[c] = beta[c]  - mean[c]*kappa[c]              (bias-free conv)
 #     lambda[c] = beta[c]  + kappa[c]*(bias[c] - mean[c])  (conv carries a bias)
-# and the kernel evaluates y = kappa*x + lambda. The fold is done here, on the
-# host, in float64 -- only the *result* is rounded to the lane dtype, because
-# that is what a real deployment would ship. `dnn/fusedconv` folds the same way.
+# The fold is done here in float64; only the result is rounded to the lane dtype.
+# The conv_bias branch matters: dropping it gives ~5e-2 error, enough to flip
+# spikes (see kernels.md).
 #
-# The conv_bias branch matters: in MS_SSA_Conv, q/k/v_conv are bias=False but
-# proj_conv is not (nn.Conv2d(dim, dim, 1, 1) defaults bias=True), and so are
-# the MLP's fc1/fc2. Dropping the bias term measures ~5e-2 of error against
-# ~3e-8 for the correct fold -- far above the ULP distance to v_threshold, i.e.
-# enough to flip spikes. See notes/statten-reference.md.
-#
-# The golden is evaluated in the lane dtype, operation for operation, in the
-# order the assembly executes:
+# The golden is evaluated in the lane dtype, op for op, matching the assembly:
 #     vfmul t, x, kappa      (rounds once)
 #     vfadd y, t, lambda     (rounds once)
-# A float64 golden rounded at the end would disagree in the last ULP for fp16
-# and produce spurious failures at atol = 0.
+# A float64 golden would disagree in the last ULP and cause spurious failures.
 #
 # Usage:
 #   datagen.py -c data/params.json --section=".data" build/data.h
 #
 # ---------------------------------------------------------------------------
-#  The knobs in data/params.json, which carries no comments of its own
+#  Knobs in data/params.json (the JSON carries no comments)
 # ---------------------------------------------------------------------------
-#   kernel        which kernel main.c binds to KTYPE: "simd" (4 interleaved
-#                 chains, any mode) or "plain_c" (the C reference, any mode).
-#                 Validated against `mode` and `unroll` by the KERNELS table
-#                 below and emitted as BN_KERNEL -- there is no -D flag for
-#                 this, on purpose: data.h depends on params.json so `make`
-#                 always rebuilds, where it does not track *_DEFS
-#                 (notes/build-run-measure.md).
-#   layout        "dense" -- y[site][channel] over a [sites, channels] grid,
-#                            work split over channels (the original).
-#                 "csr"   -- pattern-preserving: the affine map over the
-#                            nonzeros a CSR carries, ptr/idcs unchanged. For the
-#                            all-CSR conv/BN/LIF path. Adds `density` (fraction
-#                            of channels nonzero per row). bn.h's dense block is
-#                            #ifdef CWORDS, so a csr build never compiles it.
-#   density       csr layout only, mask="bernoulli": fraction of nonzeros in the
-#                 [sites, channels] mask that becomes the input CSR.
-#   mask          csr layout only. "bernoulli" - each element independently
-#                 nonzero with probability `density`.
-#                 "conv_out"  - the container sla/conv1x1 actually emits: one
-#                 dense C-wide row per non-empty site, `empty_sites` rows
-#                 dropped. density becomes (sites-empty_sites)/sites and idcs is
-#                 0..C-1 repeated, so the kappa/lambda gather is sequential.
-#                 Use this when the run is meant to represent a BN fed by a conv.
-#   empty_sites   csr layout only, mask="conv_out": how many of the `sites` rows
-#                 carry no nonzeros -- conv1x1's knob of the same name.
-#   mode          lanes packed per 64-bit word: fp64 = 1x double,
-#                 fp32x2 = 2x float, fp16x4 = 4x __fp16.
-#   channels      C, the BN axis. 768 is the real MS_SSA_Conv width.
-#   sites         T*B*N rows of C values each. The deployment figure is 784
-#                 (T=4, N=196 at 224px); 16 keeps RTL simulation short and
-#                 exercises the identical code path -- BN is elementwise, so
-#                 `sites` changes only the trip count.
-#   eps           BN epsilon. 1e-5 is torch's default and is what every BN in
-#                 the reference model uses.
-#   conv_bias     whether the conv feeding this BN carries a bias, which
-#                 selects the lambda formula above.
-#   num_workers   work split, over *channels* rather than sites: each core owns
-#   unroll        a disjoint slice of kappa/lambda, so no two cores read the
-#                 same table entry and the TCDM bank conflict that a shared
-#                 table would cause never arises (notes/snitch-platform.md).
-#                 `unroll` independent chains hide the FPU latency of the
-#                 2-instruction body. Needs channels/lanes % (workers*unroll).
-#   stimulus      "random" - x uniform over a symmetric range.
-#                 "edge"   - additionally overwrites the leading channels with
-#                            the deterministic (kappa, lambda) battery below and
-#                            the leading sites of channel 0 with extreme x, so
-#                            it is strictly more coverage at the same shape.
-#   input_scale   magnitude of the random x.
+#   kernel        "simd" (4 interleaved chains) or "plain_c" (C reference).
+#                 Validated against mode/unroll and emitted as BN_KERNEL.
+#   layout        "dense" (site x channel grid, split over channels) or
+#                 "csr" (pattern-preserving over stored nonzeros).
+#   density       csr only, mask="bernoulli": fraction of nonzeros.
+#   mask          csr only. "bernoulli" (random per element) or "conv_out"
+#                 (one dense C-wide row per non-empty site, empty_sites
+#                 rows dropped). Use conv_out to represent a BN fed by a conv.
+#   empty_sites   csr only, mask="conv_out": how many site rows are empty.
+#   mode          lanes per 64-bit word: fp64, fp32x2, fp16x4.
+#   channels      the BN axis. 768 is the real width.
+#   sites         rows of C values each. BN is elementwise so this only
+#                 changes the trip count; 16 keeps simulation short.
+#   eps           BN epsilon (1e-5, torch default).
+#   conv_bias     whether the feeding conv carries a bias (selects the
+#                 lambda formula).
+#   num_workers   work split over channels, not sites (avoids TCDM bank
+#   unroll        conflicts on the kappa/lambda table).
+#                 Needs channels/lanes % (workers*unroll) == 0.
+#   stimulus      "random" or "edge" (adds deterministic corner cases).
+#   input_scale   magnitude of random x.
 #   seed          RNG seed.
-#   section       dead knob. datagen.mk always passes --section="$(SECTION)"
-#                 and SECTION defaults to empty, and the CLI override wins over
-#                 the config, so this never reaches the emitted arrays.
+#   section       dead knob (CLI override from datagen.mk always wins).
 
 import argparse
 import pathlib
@@ -106,10 +68,7 @@ MODES = {
 }
 
 # (kernel, mode) -> (data.h enum name, required unroll or None for "any").
-#
-# This is the KTYPE table: main.c binds one kernel from the BN_KERNEL value
-# emitted below and has no other conditional in it (CLAUDE.md). Adding a kernel
-# means adding a row here, an enum value, and one arm in main.c.
+# Adding a kernel means a row here, an enum value, and one arm in main.c.
 KERNELS = {
     ('plain_c', 'fp64'):   ('BN_KERNEL_PLAIN_C', None),
     ('plain_c', 'fp32x2'): ('BN_KERNEL_PLAIN_C', None),
@@ -128,13 +87,7 @@ KERNEL_IDS = [
 
 
 def fold(gamma, beta, mean, var, eps, bias=None):
-    """The inference fold, in float64. Returns (kappa, lambda).
-
-    Folding in the lane dtype instead would be a different -- and worse --
-    deployment choice: gamma/sqrt(var+eps) can lose most of its precision in
-    fp16 when var is small, and nothing forces that loss on us because the fold
-    happens once, on the host.
-    """
+    """Inference fold in float64. Returns (kappa, lambda)."""
     kappa = gamma / np.sqrt(var + eps)
     if bias is None:
         lam = beta - mean * kappa
@@ -144,14 +97,7 @@ def fold(gamma, beta, mean, var, eps, bias=None):
 
 
 def bn_apply(x, kappa, lam, dt):
-    """y = kappa*x + lambda, rounded exactly where the assembly rounds.
-
-    Two roundings, matching
-        vfmul t, x, kappa
-        vfadd y, t, lambda
-    and *not* fused -- there is no vfmac here because the accumulator would have
-    to be preloaded with lambda, costing a move per word. See bn.h.
-    """
+    """y = kappa*x + lambda, two roundings matching vfmul then vfadd."""
     t = dt(x * kappa)
     return dt(t + lam)
 
@@ -159,9 +105,7 @@ def bn_apply(x, kappa, lam, dt):
 def edge_channels(dt, eps):
     """Deterministic (gamma, beta, mean, var) tuples for the leading channels.
 
-    Each entry is (name, gamma, beta, mean, var, what it probes). Channels are
-    independent and kappa/lambda vary along exactly this axis, so one channel is
-    one test case and the whole battery rides inside the ordinary kernel launch.
+    One channel = one test case; the battery rides inside the ordinary launch.
     """
     fin = np.finfo(dt)
     big = float(np.sqrt(fin.max))       # squared stays finite
@@ -179,11 +123,9 @@ def edge_channels(dt, eps):
 
 
 def edge_x(dt, n):
-    """Extreme x values for the leading sites of channel 0 (an identity channel).
+    """Extreme x values for the leading sites of channel 0 (identity channel).
 
-    Channel 0 is 'identity' (kappa=1, lambda=0), so y must reproduce x bit for
-    bit -- which makes these a direct test that the stream moves values
-    untouched, independent of the arithmetic.
+    kappa=1 lambda=0, so y must reproduce x bit for bit.
     """
     fin = np.finfo(dt)
     vals = [0.0, -0.0, 1.0, -1.0, fin.tiny, -fin.tiny, fin.max, -fin.max,
@@ -192,12 +134,8 @@ def edge_x(dt, n):
 
 
 def report_edge_cases(cases, kappa, lam, x, golden, dt, eps):
-    """Re-derive each case's intent from the emitted golden rather than trust it.
-
-    A corner that silently stops being a corner -- because a parameter change
-    moved it out of the lane dtype -- is worse than no corner at all, since it
-    still passes. Anything that no longer bites is reported as SLACK; a genuine
-    contradiction raises.
+    """Re-derive each case's intent from the golden. A corner that quietly
+    stops probing its corner is reported as SLACK; a contradiction raises.
     """
     inv = {
         'identity':       lambda c: np.array_equal(golden[:, c], x[:, c]),
@@ -331,12 +269,10 @@ class BNDataGen(DataGen):
         golden = bn_apply(x, kap_l, lam_l, dt)
 
         # -- kappa/lambda stream layout ------------------------------------
-        # One SSR carries both tables, because x, y and (kappa, lambda) are four
-        # operands against three SSRs. The kernel pops kappa then lambda for
-        # each of `unroll` chains in turn, so the table is laid out in exactly
-        # that order: per group of `unroll` words, the unroll kappa words first,
-        # then the unroll lambda words. Reordering this silently desynchronises
-        # the stream from the arithmetic -- it does not fail loudly.
+        # Four operands (x, y, kappa, lambda) share three SSRs, so kappa and
+        # lambda are interleaved into one stream: per group of `unroll` words,
+        # kappa first then lambda, matching the pop order. Reordering this
+        # desynchronises silently.
         groups = cwords // unroll
         kl = np.concatenate([kap_l.reshape(groups, unroll, lanes),
                              lam_l.reshape(groups, unroll, lanes)],
@@ -355,9 +291,8 @@ class BNDataGen(DataGen):
         print(f"work split: {workers} workers x {unroll} chains, "
               f"{cwpc} channel words/core, {blocks} frep blocks/core")
 
-        # How far the lane dtype strays from an exact evaluation -- diagnostic
-        # only. The golden follows the hardware, so a nonzero count is expected
-        # for fp16 and is not an error.
+        # Diagnostic: lane-dtype vs float64 mismatches (expected nonzero for
+        # fp16 since the golden follows the hardware's rounding).
         ideal = (x.astype(np.float64) * kappa + lam).astype(dt)
         print(f"lane-dtype vs float64 mismatches = "
               f"{int(np.count_nonzero(ideal != golden))}/{golden.size}"
@@ -388,8 +323,7 @@ class BNDataGen(DataGen):
         h += f"#define RES_WORDS      {sites * cwords}\n"
         h += f"#define KL_WORDS       {2 * cwords}\n\n"
 
-        h += "// Kernel selection: `kernel` x `mode` in params.json. main.c binds\n"
-        h += "// exactly one of these to KTYPE and has no other conditional.\n"
+        h += "// Kernel selection: `kernel` x `mode` in params.json.\n"
         for i, name in enumerate(KERNEL_IDS):
             h += f"#define {name:<21s} {i}\n"
         h += f"#define BN_KERNEL             {kernel_id}\n"
@@ -400,7 +334,7 @@ class BNDataGen(DataGen):
 
         h += f"// x_vals / golden_y: [{sites} sites][{C} channels], row-major\n"
         h += f"// kl_vals: per group of {unroll} words, {unroll} kappa words then\n"
-        h += f"//          {unroll} lambda words -- the kernel's pop order\n\n"
+        h += f"//          {unroll} lambda words, the kernel's pop order\n\n"
 
         h += format_array_definition(ctype, 'x_vals', x.flatten(),
                                      section=section) + "\n\n"
@@ -438,21 +372,16 @@ class BNDataGen(DataGen):
         kappa, lam = fold(gamma, beta, mean, var, eps, bias)
         kap_l, lam_l = dt(kappa), dt(lam)
 
-        # -- a binary [sites, C] mask -> CSR, values with distinct magnitudes -
-        # `mask` picks where the nonzeros are. BN is elementwise over the stored
-        # entries, so only nnz drives the cost -- but the *indices* drive the
-        # kappa/lambda gather, so the pattern is not cosmetic.
+        # -- a binary [sites, C] mask -> CSR ---------------------------------
+        # Only nnz drives the BN cost, but the indices drive the kappa/lambda
+        # gather, so the pattern is not cosmetic.
         mask = p.get('mask', 'bernoulli')
         if mask not in ('bernoulli', 'conv_out'):
             raise ValueError("mask must be 'bernoulli' or 'conv_out'")
         if mask == 'conv_out':
-            # Exactly the container sla/conv1x1 emits: a 1x1 conv over a sparse
-            # input has no element sparsity in its result, so its CSR keeps one
-            # *dense* COUT-wide row per non-empty input site and drops the empty
-            # ones (conv1x1/scripts/datagen.py, the "CSR-container output"
-            # block). density is therefore not a free knob here -- it is
-            # (sites - empty_sites)/sites -- and idcs is 0..C-1 repeated, a
-            # sequential gather rather than a scattered one.
+            # The container conv1x1 emits: one dense C-wide row per non-empty
+            # site, empty ones dropped. density = (sites-empty_sites)/sites,
+            # and idcs is 0..C-1 repeated (sequential gather).
             empty = int(p.get('empty_sites', 0))
             if not 0 <= empty < sites:
                 raise ValueError(f"empty_sites={empty} must be in [0, {sites})")
@@ -488,7 +417,7 @@ class BNDataGen(DataGen):
         print(f"channels = {C}  sites = {sites}  density = {density:.3f}")
         print(f"conv_bias = {use_bias}  nnz = {nnz}  padded to {nnz_pad} "
               f"({nnz_words} words, {wpc}/core over {workers} workers)")
-        print(f"kl_source = {kl_source}  -- "
+        print(f"kl_source = {kl_source}: "
               + ("kappa/lambda gathered host-side (2*nnz lane values shipped): "
                  "measures the arithmetic alone"
                  if kl_source == 'host' else
@@ -537,9 +466,8 @@ class BNDataGen(DataGen):
         h += f"#define BN_KL_EXPAND          1\n"
         h += f"#define BN_KL_SOURCE          " \
              f"{'BN_KL_EXPAND' if kl_source == 'expand' else 'BN_KL_HOST'}\n"
-        # The expand packs `lanes` gathered values per word, so it is selected
-        # by mode alone -- not by `kernel`. That is what lets the plain-C apply
-        # pair with the same expand its SIMD sibling uses.
+        # Expand is selected by mode alone (not kernel), so the plain-C apply
+        # pairs with the same expand its SIMD sibling uses.
         h += f"#define BN_EXPAND_FP64        0\n"
         h += f"#define BN_EXPAND_FP32X2      1\n"
         h += f"#define BN_EXPAND_FP16X4      2\n"
@@ -554,11 +482,9 @@ class BNDataGen(DataGen):
         h += format_array_definition(ctype, 'x_vals', x_pad, section=section) + "\n\n"
 
         # -- the kappa/lambda stream, per kl_source -------------------------
-        # Both sources must yield the SAME interleaved stream, bit for bit, so
-        # one golden serves both. That is why the expand tables are the
-        # *already lane-rounded* fold widened back to double: fp64 -> fp32 ->
-        # fp16 through the kernel's fcvt/vfcpk is then exact, and no
-        # double-rounding gap opens between the two paths.
+        # Both sources must produce the same interleaved stream bit for bit.
+        # The expand tables are the lane-rounded fold widened back to double
+        # so the fcvt/vfcpk path is exact (no double-rounding gap).
         groups = nnz_pad // lanes
         kl = np.concatenate([
             np.stack([kap_l[idcs_pad].reshape(groups, lanes),
@@ -575,7 +501,7 @@ class BNDataGen(DataGen):
         else:
             h += f"// idcs_vals:  [{nnz_pad}] channel of each nonzero, padded with 0\n"
             h += f"// kappa_d_vals / lambda_d_vals: [{C}] the folded affine, lane-\n"
-            h += f"//          rounded then widened to fp64 -- the indirect SSR\n"
+            h += f"//          rounded then widened to fp64 (the indirect SSR\n"
             h += f"//          addresses 8-byte words only (bn.h)\n"
             h += f"// golden_kl: [{2*nnz_pad}] what bn_csr_expand_* must produce\n\n"
             h += format_array_definition('uint16_t', 'idcs_vals', idcs_pad,

@@ -4,10 +4,9 @@ SRC_DIR          := $(SN_ROOT)/sw/kernels/sla/$(APP)/src
 SRCS             := $(SN_ROOT)/sw/kernels/sla/$(APP)/src/main.c
 $(APP)_INCDIRS   := $(SN_ROOT)/sw/kernels/sla/$(APP)/data
 
-# No variant knob here: `kernel` and `mode` in data/params.json select the
-# kernel and datagen.py emits BN_KERNEL for main.c to bind KTYPE from
-# (CLAUDE.md). data.h depends on params.json, so a variant change always
-# rebuilds -- unlike a *_DEFS flag, which make does not track.
+# No variant knob here: kernel/mode in params.json select the variant,
+# datagen.py emits BN_KERNEL, and main.c binds KTYPE from it. data.h depends
+# on params.json so a variant change always rebuilds.
 
 # Data generation BEFORE compilation setup
 include $(SN_ROOT)/sw/kernels/datagen.mk

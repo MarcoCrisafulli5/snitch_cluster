@@ -3,24 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Standalone BatchNorm-at-inference kernel: Y = kappa*X + lambda, per channel.
-//
-// This is the normalisation stage of MS_SSA_Conv (STAtten, arXiv 2409.19764),
-// where every one of the four live 1x1 convs is followed by a BN and then a
-// LIF.
-//
-// Two layouts, `layout` in params.json:
-//   dense  Y[site][channel] over a [SITES, CHANNELS] grid. Work splits over
-//          *channels* so each core owns a disjoint kappa/lambda slice and the
-//          TCDM bank conflict a shared table would cause never arises.
-//   csr    Pattern-preserving: the affine map over the nonzeros a CSR carries,
-//          ptr/idcs unchanged. For the all-CSR conv/BN/LIF path where the
-//          expensive dense->CSR compaction is done once, up front. kappa/lambda
-//          are gathered per nonzero (bn_csr_gather) then the arithmetic streams
-//          like the dense body. Work splits over packed nonzero words.
-//
-// Everything below is derived from data.h. The KTYPE selection block is the
-// only kernel conditional; BN_LAYOUT gates the pipeline shape (there is no -D
-// flag).
+// `layout` in params.json selects dense (site x channel grid) or csr
+// (pattern-preserving over stored nonzeros). Variant selection through
+// data.h, not -D flags. See kernels.md for the fold and measurements.
 
 #include "snrt.h"
 #include "stddef.h"
@@ -52,17 +37,17 @@ uint32_t __attribute__((section(".data"))) cycle_expand;   // kl build, 0 if hos
 #elif BN_KERNEL == BN_KERNEL_FP16X4
     #define KTYPE bn_apply_fp16x4
 #else
-    #error "BN_KERNEL is not one of the values data.h defines -- check `kernel` and `mode`"
+    #error "BN_KERNEL is not one of the values data.h defines, check `kernel` and `mode`"
 #endif
 
 static_assert(CWORDS * SIMD_COLS == CHANNELS, "CWORDS must tile CHANNELS");
 static_assert(CWORDS % (NUM_WORKERS * UNROLL) == 0,
-              "channel words must tile num_workers*unroll -- see datagen.py");
+              "channel words must tile num_workers*unroll (see datagen.py)");
 static_assert(CWORDS_PER_CORE * NUM_WORKERS == CWORDS, "channel split must be exact");
 static_assert(BLOCKS_PER_CORE * UNROLL == CWORDS_PER_CORE * SITES,
               "frep trip count must cover the core's words exactly");
 static_assert(UNROLL == BN_KERNEL_UNROLL,
-              "UNROLL must match the selected kernel -- see datagen.py");
+              "UNROLL must match the selected kernel (see datagen.py)");
 
 typedef struct {
     double x[RES_WORDS];
@@ -115,9 +100,7 @@ int main() {
 #else  // BN_LAYOUT == BN_LAYOUT_CSR
 // ===========================================================================
 
-// KTYPE is the apply, selected by `kernel` x `mode` as everywhere else. Both
-// variants take one signature -- (x, y, kl, words) -- so the call site is
-// unconditional; the plain-C reference reads the same interleaved kl stream.
+// KTYPE is the apply, same signature (x, y, kl, words) for all variants.
 #if   BN_KERNEL == BN_KERNEL_PLAIN_C
     #define KTYPE bn_csr_apply_c
 #elif BN_KERNEL == BN_KERNEL_FP64
@@ -127,14 +110,11 @@ int main() {
 #elif BN_KERNEL == BN_KERNEL_FP16X4
     #define KTYPE bn_csr_apply_fp16x4
 #else
-    #error "BN_KERNEL is not one of the values data.h defines -- check `kernel` and `mode`"
+    #error "BN_KERNEL is not one of the values data.h defines, check `kernel` and `mode`"
 #endif
 
-// ETYPE is the kappa/lambda expand. It is selected by BN_EXPAND, which datagen
-// derives from `mode` alone -- how many lanes get packed into a word is a lane
-// -width property, not a kernel choice, so the plain-C apply pairs with the
-// same expand its SIMD sibling does. Bound unconditionally; called only when
-// kl_source = expand.
+// ETYPE is the kappa/lambda expand, selected by BN_EXPAND (derived from `mode`
+// alone, not `kernel`). Called only when kl_source = expand.
 #if   BN_EXPAND == BN_EXPAND_FP64
     #define ETYPE bn_csr_expand_fp64
 #elif BN_EXPAND == BN_EXPAND_FP32X2
@@ -142,7 +122,7 @@ int main() {
 #elif BN_EXPAND == BN_EXPAND_FP16X4
     #define ETYPE bn_csr_expand_fp16x4
 #else
-    #error "BN_EXPAND is not one of the values data.h defines -- check `mode`"
+    #error "BN_EXPAND is not one of the values data.h defines, check `mode`"
 #endif
 
 static_assert(NNZ_WORDS * SIMD_COLS == NNZ_PAD, "NNZ_WORDS must tile NNZ_PAD");
@@ -155,7 +135,7 @@ typedef struct {
 #if BN_KL_SOURCE == BN_KL_EXPAND
     // O(CHANNELS) tables plus the index list, against the host source's
     // O(nnz) pre-gathered stream. fp64 because the indirect SSR addresses
-    // 8-byte words only -- bn.h.
+    // 8-byte words only (bn.h).
     uint16_t idcs[NNZ_PAD];
     double   kappa_d[CHANNELS];
     double   lambda_d[CHANNELS];
@@ -164,10 +144,8 @@ typedef struct {
 tcdm_t __tcdm __attribute__((section(".tcdm")));
 static_assert(sizeof(tcdm_t) <= 112 * 1024, "TCDM heap overflow (112 KiB usable)");
 
-// idcs / ptrs are pattern-preserving -- the kernel never writes them, so only
-// the values are checked. datagen emits golden_idcs / golden_ptrs for a
-// future verify.py that reads the input CSR back and diffs, but nothing writes
-// those arrays today.
+// Only values are checked; idcs/ptrs are untouched by the kernel.
+// golden_idcs/golden_ptrs are emitted for a future structural verify.
 static inline uint32_t verify_y(void) {
     lane_t const * const got = (lane_t const *)res_vals;
     uint32_t errs = 0;
@@ -192,11 +170,8 @@ int main() {
     }
     snrt_cluster_hw_barrier();
 
-    // Stage 1: build the interleaved kappa/lambda stream, if it was not
-    // shipped. Splits over the same disjoint word ranges the apply uses -- no
-    // running total, so it parallelises across all workers. Timed separately:
-    // it is the cost the host-side source is trading away, and a stage outside
-    // the timed region is a stage being quoted as free.
+    // Stage 1: build the interleaved kappa/lambda stream if not host-shipped.
+    // Timed separately so the expand cost is visible.
     volatile uint32_t t_exp = __rt_get_timer();
 #if BN_KL_SOURCE == BN_KL_EXPAND
     if (coreid < NUM_WORKERS) {

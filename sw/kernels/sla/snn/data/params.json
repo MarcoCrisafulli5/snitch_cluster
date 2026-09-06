@@ -1,12 +1,19 @@
 {   
     "mode": "fp16x4",
+    "output_mode": "interleaved",
     "k": "/repo/sw/kernels/sla/snn/data/k_chunks_transposed.json",
     "v": "/repo/sw/kernels/sla/snn/data/v_chunks.json",
     "scaling_factor": 0.5,
     "section": ".data",
     "chunk": 0,
     "batch": 0,
-    "head": 3,
+    "head": 1,
+    "stimulus": "real",
+    "density": 0.5,
+    "seed": 0,
+    "synth_head_dim": 48,
+    "synth_seq": 64,
+
     "debug": false,
     "debug_size": 128
 }

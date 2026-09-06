@@ -1,0 +1,22 @@
+{
+    "kernel": "ssr",
+
+    "timesteps": 4,
+    "neurons": 768,
+
+    "tau": 2.0,
+    "v_threshold": 0.5,
+    "v_reset": 0.0,
+    "decay_input": true,
+
+    "num_workers": 8,
+
+    "unroll": 4,
+
+    "density": 0.36,
+    "input_max": 4,
+    "input_scale": 1.0,
+    "seed": 0,
+
+    "section": ".data"
+}

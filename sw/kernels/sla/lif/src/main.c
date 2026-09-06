@@ -3,22 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Standalone LIF kernel: S = LIF(X) over TIMESTEPS steps and NEURONS neurons.
-//
-// This is the spike-generation stage of STAtten (arXiv 2409.19764),
-//   STAtten(X[b]) = LIF(Q[b] K^T[b] V[b] * alpha),
-// split out from the attention itself. The stimulus is synthetic for now; once
-// Q(K^T V)*alpha exists it feeds this kernel directly.
-//
-// Parallelisation: LIF's recurrence runs along *time*, and every neuron is
-// independent of every other, so the work splits over neurons and each core
-// runs the whole timestep loop on membrane state held privately in registers.
-// No inter-core communication, no barriers inside the kernel.
-//
-// Everything below is derived from data.h, i.e. from data/params.json, so the
-// binary cannot disagree with the data it was built against. That includes
-// *which kernel runs*: `kernel` and `mode` in params.json pick it, datagen.py
-// validates the pair and emits LIF_KERNEL, and the block below is the only
-// conditional in this file. There is no -D flag to get out of step with.
+// Work splits over neurons; each core holds membrane state in registers.
+// Variant selection through data.h, not -D flags. See kernels.md.
 
 #include "snrt.h"
 #include "stddef.h"
@@ -27,8 +13,7 @@
 #include "data.h"
 #include "lif.h"
 
-// Every kernel takes (x, s, words) with the pointers already offset to this
-// core's slice
+// All variants share (x, s, words, k); k is the core's pre-packed constants.
 #if   LIF_KERNEL == LIF_KERNEL_PLAIN_C
     #define KTYPE lif_update_c
 #elif LIF_KERNEL == LIF_KERNEL_SCALAR
@@ -39,8 +24,12 @@
     #define KTYPE lif_update_fp32x2
 #elif LIF_KERNEL == LIF_KERNEL_FP16X4
     #define KTYPE lif_update_fp16x4
+#elif LIF_KERNEL == LIF_KERNEL_PACKED_FP32X2
+    #define KTYPE lif_update_packed_fp32x2
+#elif LIF_KERNEL == LIF_KERNEL_PACKED_FP16X4
+    #define KTYPE lif_update_packed_fp16x4
 #else
-    #error "LIF_KERNEL is not one of the values data.h defines -- check `kernel` and `mode` in data/params.json"
+    #error "LIF_KERNEL is not one of the values data.h defines, check `kernel` and `mode` in data/params.json"
 #endif
 
 // LANE_T is the C type of one lane, emitted alongside SIMD_COLS.
@@ -50,12 +39,14 @@ static_assert(sizeof(lane_t) * SIMD_COLS == sizeof(double),
               "SIMD_COLS lanes of lane_t must exactly fill one 64-bit word");
 static_assert(WORDS * SIMD_COLS == NEURONS, "WORDS must tile NEURONS");
 static_assert(WORDS % (NUM_WORKERS * UNROLL) == 0,
-              "neuron words must tile num_workers*unroll -- see datagen.py");
+              "neuron words must tile num_workers*unroll (see datagen.py)");
 // Each kernel fixes its own chain count
 static_assert(UNROLL == LIF_KERNEL_UNROLL,
-              "UNROLL must match the selected kernel -- see datagen.py");
+              "UNROLL must match the selected kernel (see datagen.py)");
 
-#define DMA_CORE NUM_WORKERS
+// DMA core is past the configured workers, not the busy ones (drop_workers
+// can reduce NUM_WORKERS below NUM_WORKERS_CFG).
+#define DMA_CORE NUM_WORKERS_CFG
 
 // Raw kernel output: packed 64-bit words, reinterpreted as lane_t on verify.
 double __attribute__((section(".data"))) res_vals[RES_WORDS];
@@ -66,14 +57,15 @@ uint32_t __attribute__((section(".data"))) cycle_count;
 typedef struct {
     double x[RES_WORDS];
     double s[RES_WORDS];
+    // Pre-packed constants, replicated per worker to avoid TCDM bank conflicts.
+    double k[NUM_WORKERS * LIF_CONST_WORDS];
 } tcdm_t;
 
 tcdm_t __tcdm __attribute__((section(".tcdm")));
 
 static_assert(sizeof(tcdm_t) <= 112 * 1024, "TCDM heap overflow (112 KiB usable)");
 
-// Spikes are exactly 0.0 or 1.0 in every format, and the golden is simulated in
-// the lane dtype op-for-op
+// Golden is simulated in the lane dtype op-for-op, so comparison is exact.
 static inline uint32_t verify_spikes(uint32_t coreid, uint32_t num_cores) {
     lane_t const * const got = (lane_t const *)res_vals;
     uint32_t errs = 0;
@@ -87,9 +79,10 @@ int main() {
 
     if (coreid == DMA_CORE) {
         snrt_dma_start_1d(__tcdm.x, x_vals, sizeof(x_vals), 0);
+        snrt_dma_start_1d(__tcdm.k, lif_consts, sizeof(lif_consts), 0);
         snrt_dma_wait_all(0);
     }
-    snrt_cluster_hw_barrier();          // stimulus is in TCDM
+    snrt_cluster_hw_barrier();          // stimulus and constants are in TCDM
 
     volatile uint32_t cycles = __rt_get_timer();
     if (coreid < NUM_WORKERS) {
@@ -97,7 +90,8 @@ int main() {
         uint32_t const words_per_core = WORDS / NUM_WORKERS;
         KTYPE(__tcdm.x + coreid * words_per_core,
               __tcdm.s + coreid * words_per_core,
-              words_per_core);
+              words_per_core,
+              __tcdm.k + coreid * LIF_CONST_WORDS);
     }
     cycles = __rt_get_timer() - cycles;
     __rt_fpu_fence_full();

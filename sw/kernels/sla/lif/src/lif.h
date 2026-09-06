@@ -4,77 +4,32 @@
 //
 // Leaky Integrate-and-Fire neuron update, SIMD and SSR-streamed.
 //
-// Per neuron, per timestep (SpikingJelly LIFNode semantics, hard reset to 0):
+// Per neuron, per timestep (SpikingJelly LIFNode, hard reset to 0):
 //     H = V*K1 + X*K2
 //     S = (H >= V_th) ? 1 : 0
 //     V = H * (1 - S)
 //
-// The spike function is deliberately compare-free. The Xfvec comparisons
-// (vfge.h and friends) decode with rd_is_fp = 0 -- they write a lane mask to
-// the *integer* regfile -- and snitch_sequencer.sv excludes them from FREP:
-// "Instructions which explicitly sync between int and float pipeline are not
-// supported within an FREP". Using them would forfeit any hope of an frep'd
-// inner loop. Instead the sign bit does the work:
-//
+// Compare-free Heaviside (SIMD compares break frep, see snitch-platform.md):
 //     D = H - V_th
-//     S = max(+sign(D), 0)   -> 1 when D >= 0, else 0
-//     M = max(-sign(D), 0)   -> the complement, i.e. 1 - S
+//     S = max(+sign(D), 0)       1 when D >= 0, else 0
+//     M = max(-sign(D), 0)       the complement (1 - S)
+// IEEE: H - V_th = +0.0 when equal (sign bit clear), so exact equality fires.
 //
-// IEEE gives H - V_th = +0.0 with a clear sign bit when H == V_th, so a
-// membrane resting exactly on the threshold fires. That matches SpikingJelly's
-// heaviside(x) = (x >= 0); the STAtten paper's prose writes a strict '>'.
+// All seven variants share the signature (x, s, words, k). Only the two
+// `packed` kernels read k; the rest splat constants in-body and ignore it.
 //
-// Everything stays in the FP register file: 8 instructions per 64-bit word,
-// no integer round-trip, no branches in the neuron body.
+// Register budget (4-chain kernels):
+// ft0  X (SSR0)     ft3 ONES   fs0-fs3 V    fs4-fs7 H
+// ft1  S (SSR1)     ft4 ZEROS  fs8-fs11 D   fa0-fa3 M
+// ft2  (reserved)   ft5 K1  ft6 K2  ft7 VTH
 //
-// ---------------------------------------------------------------------------
-//  Five kernels, one signature
-// ---------------------------------------------------------------------------
-// Per CLAUDE.md's variant-selection rule there is no preprocessor ladder here:
-// each variant is a complete function, written out the way snn.h writes its
-// three, and data.h says which one main.c binds to KTYPE. They all take
+// Instructions interleaved by row across 4 chains so consecutive instructions
+// are independent and FPU latency is covered. Row order matches stream order.
 //
-//     (x, s, words)   x, s already offset to this core's slice
-//                     words = 64-bit words of neurons this core owns
-//
-// so the call site never branches. Each kernel converts `words` into whatever
-// it counts in.
-//
-//   lif_update_c          plain C, one neuron at a time, in the lane dtype
-//   lif_update_scalar     fp64, 1 chain, frep over the timestep loop
-//   lif_update_fp64       fp64,   4 interleaved chains
-//   lif_update_fp32x2     2x fp32, 4 interleaved chains
-//   lif_update_fp16x4     4x fp16, 4 interleaved chains
-//
-// The three 4-chain kernels are the same 32-instruction body in three dtypes,
-// spelled out rather than folded behind macros. Read one and you have read the
-// algorithm; diff two and the only differences are the mnemonic suffix and the
-// width of the constants.
-//
-// ---------------------------------------------------------------------------
-//  Register budget (the three 4-chain kernels)
-// ---------------------------------------------------------------------------
-// ft0  X stream (SSR0)     ft3 ONES   fs0-fs3   V, membrane potentials
-// ft1  S stream (SSR1)     ft4 ZEROS  fs4-fs7   H, charged potentials
-// ft2  unused (reserved)   ft5 K1     fs8-fs11  D, H - V_th then sign(D)
-//                          ft6 K2     fa0-fa3   M, the reset mask (1 - S)
-//                          ft7 VTH
-// 24 of 32 FP registers, for 4 chains in flight.
-//
-// Instructions are emitted **interleaved by row across the four chains**, not
-// chain by chain: consecutive instructions belong to different chains, so the
-// dependency distance is 4 and the FPU latency is covered without frep. The row
-// order is also the order the two streams are popped and pushed in -- reorder
-// it and the streams silently desynchronise.
-//
-// Stream geometry, identical for input and output and for every dtype (the
-// streams move 64-bit words; how many lanes sit inside one is the FPU's
-// business, not the address generator's):
-//   dim0  chain j within a block   UNROLL words, 8 B apart
-//   dim1  timestep                 one timestep is WORDS words
-//   dim2  block                    UNROLL words further along
-// Writing the pointer to RPTR_2 / WPTR_2 is what selects a 3D stream:
-// config word 26 = {no_indir=1, write=0, dims=2}, 30 = {1, write=1, 2}.
+// 3D SSR stream (same for input and output, all dtypes):
+//   dim0: chain within block     UNROLL words, 8 B stride
+//   dim1: timestep               WORDS words stride
+//   dim2: block                  UNROLL words stride
 
 #pragma once
 
@@ -84,19 +39,17 @@
 // ---------------------------------------------------------------------------
 //  4x __fp16, 4 interleaved chains
 // ---------------------------------------------------------------------------
-// The membrane potential never leaves a register: it is zeroed at the top of
-// each block and dies with it, so there is no membrane array in TCDM and no
-// traffic beyond the two streams.
-//
 // vfcpk*.h.s takes single-precision sources, hence the float constants.
 static inline void lif_update_fp16x4(
     const double * const x,
     double * const       s,
-    uint32_t const       words
+    uint32_t const       words,
+    const double * const k
 ) {
     uint32_t const nblocks = words / 4;         // 4 chains per block
     if (!nblocks) return;
     uint32_t blk = nblocks;
+    (void)k;                                    // constants are splat in-body
 
     __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
@@ -183,16 +136,17 @@ static inline void lif_update_fp16x4(
 // ---------------------------------------------------------------------------
 //  2x float, 4 interleaved chains
 // ---------------------------------------------------------------------------
-// Same body as lif_update_fp16x4 with the .s suffix; one vfcpka.s.s fills a
-// whole 64-bit word, so the constants take one instruction each instead of two.
+// Same body with .s suffix; vfcpka.s.s fills a whole word (one instruction).
 static inline void lif_update_fp32x2(
     const double * const x,
     double * const       s,
-    uint32_t const       words
+    uint32_t const       words,
+    const double * const k
 ) {
     uint32_t const nblocks = words / 4;         // 4 chains per block
     if (!nblocks) return;
     uint32_t blk = nblocks;
+    (void)k;                                    // constants are splat in-body
 
     __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
@@ -274,21 +228,19 @@ static inline void lif_update_fp32x2(
 // ---------------------------------------------------------------------------
 //  scalar double, 4 interleaved chains
 // ---------------------------------------------------------------------------
-// One lane per word, so this is the control for the interleave on its own: same
-// width as lif_update_scalar below, four chains instead of one.
-//
-// Two spellings differ from the SIMD kernels beyond the suffix. Constants move
-// with fmv.d, which copies all 64 bits, where vfcpk*.?.s reads the low 32 as
-// fp32 -- so the constants are doubles here. And there is no fmac.d: the
-// four-operand fmadd.d does the same job with the accumulator named twice.
+// Control for the interleave effect: same width as lif_update_scalar, 4 chains
+// instead of 1. fmv.d for constants (copies all 64 bits), fmadd.d in place of
+// the SIMD vfmac (no fmac.d exists).
 static inline void lif_update_fp64(
     const double * const x,
     double * const       s,
-    uint32_t const       words
+    uint32_t const       words,
+    const double * const k
 ) {
     uint32_t const nblocks = words / 4;         // 4 chains per block
     if (!nblocks) return;
     uint32_t blk = nblocks;
+    (void)k;                                    // constants are splat in-body
 
     __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
@@ -368,28 +320,21 @@ static inline void lif_update_fp64(
 }
 
 // ---------------------------------------------------------------------------
-//  scalar double, 1 chain -- the readable baseline
+//  scalar double, 1 chain, frep'd
 // ---------------------------------------------------------------------------
-// No SIMD, no interleaving, no register blocking: the entire neuron fits in
-// ft8..ft11 and the whole kernel lives in ft0..ft11, so it touches no
-// callee-saved registers.
-//
-// This is the one kernel that uses frep: it repeats the 8-instruction body
-// TIMESTEPS times with no loop control in between. The V -> V dependency is
-// carried in ft9 across frep iterations; the FPU scoreboard resolves it, at the
-// cost of stalling on the chain -- which is exactly the stall the four-chain
-// kernels above remove.
-//
-// fp64 only: one lane per word, so `words` is also the neuron count. The stream
-// is 2D here, not 3D -- timestep fastest, then neuron. RPTR_1 / WPTR_1 select
-// two dimensions, same encoding rule as RPTR_2 above.
+// fp64 only, one neuron at a time, frep repeats the 8-instruction body
+// TIMESTEPS times. The V->V dependency stalls because there is only one chain,
+// which is what the 4-chain kernels above remove.
+// 2D stream (timestep fastest, then neuron): RPTR_1/WPTR_1.
 static inline void lif_update_scalar(
     const double * const x,
     double * const       s,
-    uint32_t const       words
+    uint32_t const       words,
+    const double * const k
 ) {
     if (!words) return;
     uint32_t n = words;
+    (void)k;                                    // constants are splat in-body
 
     __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
     __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
@@ -432,23 +377,204 @@ static inline void lif_update_scalar(
     __RT_SSSR_BLOCK_END
 }
 
-// ---------------------------------------------------------------------------
-//  Plain C reference
-// ---------------------------------------------------------------------------
-// The same neuron written the obvious way, one neuron at a time. Kept for
-// debugging and to measure what the assembly actually buys -- it is the honest
-// baseline. Works in every dtype: LANE_T comes from data.h.
+// ===========================================================================
+//  Pre-packed constants + frep'd timestep loop
+// ===========================================================================
+// Constants arrive as fp64 words whose bit pattern is the SIMD word (datagen
+// packs them), eliminating the vfcpka/vfcpkb prologue. The timestep loop is
+// frep'd: the body is exactly 32 FP instructions, filling the sequencer buffer
+// with zero headroom (BufferDepth = 32, max_inst field = 5 bits = 31).
+// The block loop stays a branch because it would be 36 instructions with an
+// integer mv, both over budget.
 //
-// `x` and `s` are already offset to this core's slice, and the stride between
-// timesteps is the *whole* row (NEURONS lanes), not the slice.
+// k points at this core's private copy of the 5 packed words (replicated per
+// worker to avoid TCDM bank conflicts, see snitch-platform.md):
+//   k[0] ONES   k[1] ZEROS   k[2] K1   k[3] K2   k[4] V_th
+
+// ---------------------------------------------------------------------------
+//  4x __fp16, 4 interleaved chains, pre-packed constants, frep'd timesteps
+// ---------------------------------------------------------------------------
+static inline void lif_update_packed_fp16x4(
+    const double * const x,
+    double * const       s,
+    uint32_t const       words,
+    const double * const k
+) {
+    uint32_t const nblocks = words / 4;         // 4 chains per block
+    if (!nblocks) return;
+    uint32_t blk = nblocks;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_3d(0, UNROLL, 8, TIMESTEPS, WORDS * 8, nblocks, UNROLL * 8);
+    __rt_sssr_bound_stride_3d(1, UNROLL, 8, TIMESTEPS, WORDS * 8, nblocks, UNROLL * 8);
+    __rt_sssr_cfg_write_ptr((void *)x, 0, __RT_SSSR_REG_RPTR_2);
+    __rt_sssr_cfg_write_ptr(s,         1, __RT_SSSR_REG_WPTR_2);
+
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        // ---- constants: already packed, one load each ----
+        "fld       ft3, 0(%[k])         \n"     // ONES
+        "fld       ft4, 8(%[k])         \n"     // ZEROS
+        "fld       ft5, 16(%[k])        \n"     // K1
+        "fld       ft6, 24(%[k])        \n"     // K2
+        "fld       ft7, 32(%[k])        \n"     // V_th
+
+        // ---- block loop: reset the four membranes ----
+    "1:  fmv.d     fs0, ft4             \n"     // V0 = 0
+        "fmv.d     fs1, ft4             \n"     // V1 = 0
+        "fmv.d     fs2, ft4             \n"     // V2 = 0
+        "fmv.d     fs3, ft4             \n"     // V3 = 0
+
+        // ---- timestep loop: 8 rows x 4 chains, replayed by the sequencer ----
+        "frep.o    %[tm1], 32, 0, 0     \n"     // the 32 below, TIMESTEPS times
+        "vfmul.h   fs4, fs0, ft5        \n"     // H = V*K1
+        "vfmul.h   fs5, fs1, ft5        \n"
+        "vfmul.h   fs6, fs2, ft5        \n"
+        "vfmul.h   fs7, fs3, ft5        \n"
+        "vfmac.h   fs4, ft0, ft6        \n"     // H += X*K2   (pops SSR0)
+        "vfmac.h   fs5, ft0, ft6        \n"
+        "vfmac.h   fs6, ft0, ft6        \n"
+        "vfmac.h   fs7, ft0, ft6        \n"
+        "vfsub.h   fs8,  fs4, ft7       \n"     // D = H - V_th
+        "vfsub.h   fs9,  fs5, ft7       \n"
+        "vfsub.h   fs10, fs6, ft7       \n"
+        "vfsub.h   fs11, fs7, ft7       \n"
+        "vfsgnjn.h fa0, ft3, fs8        \n"     // M = -sign(D)
+        "vfsgnjn.h fa1, ft3, fs9        \n"
+        "vfsgnjn.h fa2, ft3, fs10       \n"
+        "vfsgnjn.h fa3, ft3, fs11       \n"
+        "vfsgnj.h  fs8,  ft3, fs8       \n"     // D = +sign(D)
+        "vfsgnj.h  fs9,  ft3, fs9       \n"
+        "vfsgnj.h  fs10, ft3, fs10      \n"
+        "vfsgnj.h  fs11, ft3, fs11      \n"
+        "vfmax.h   ft1, fs8,  ft4       \n"     // S = max(+sign,0)  (pushes SSR1)
+        "vfmax.h   ft1, fs9,  ft4       \n"
+        "vfmax.h   ft1, fs10, ft4       \n"
+        "vfmax.h   ft1, fs11, ft4       \n"
+        "vfmax.h   fa0, fa0, ft4        \n"     // M = 1 - S
+        "vfmax.h   fa1, fa1, ft4        \n"
+        "vfmax.h   fa2, fa2, ft4        \n"
+        "vfmax.h   fa3, fa3, ft4        \n"
+        "vfmul.h   fs0, fs4, fa0        \n"     // V = H*M   (hard reset)
+        "vfmul.h   fs1, fs5, fa1        \n"
+        "vfmul.h   fs2, fs6, fa2        \n"
+        "vfmul.h   fs3, fs7, fa3        \n"
+
+        "addi      %[nblk], %[nblk], -1 \n"
+        "bnez      %[nblk], 1b          \n"
+        :   [nblk]"+&r"(blk)
+        :   [tm1]"r"(TIMESTEPS - 1), [k]"r"(k)
+        :   "memory",
+            "ft3", "ft4", "ft5", "ft6", "ft7",
+            "fs0", "fs1", "fs2",  "fs3",  "fs4", "fs5", "fs6", "fs7",
+            "fs8", "fs9", "fs10", "fs11",
+            "fa0", "fa1", "fa2",  "fa3"
+    );
+    __rt_sssr_wait_done(1);         // drain before the SSRs are torn down
+    __RT_SSSR_BLOCK_END
+}
+
+// ---------------------------------------------------------------------------
+//  2x float, 4 interleaved chains, pre-packed constants, frep'd timesteps
+// ---------------------------------------------------------------------------
+// Same body with .s suffix. Drops a smaller prologue than fp16x4 (5 vs 10
+// instructions), so this variant isolates the frep effect from the packing.
+static inline void lif_update_packed_fp32x2(
+    const double * const x,
+    double * const       s,
+    uint32_t const       words,
+    const double * const k
+) {
+    uint32_t const nblocks = words / 4;         // 4 chains per block
+    if (!nblocks) return;
+    uint32_t blk = nblocks;
+
+    __rt_sssr_cfg_write(0, 0, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_cfg_write(0, 1, __RT_SSSR_REG_REPEAT);
+    __rt_sssr_bound_stride_3d(0, UNROLL, 8, TIMESTEPS, WORDS * 8, nblocks, UNROLL * 8);
+    __rt_sssr_bound_stride_3d(1, UNROLL, 8, TIMESTEPS, WORDS * 8, nblocks, UNROLL * 8);
+    __rt_sssr_cfg_write_ptr((void *)x, 0, __RT_SSSR_REG_RPTR_2);
+    __rt_sssr_cfg_write_ptr(s,         1, __RT_SSSR_REG_WPTR_2);
+
+    __RT_SSSR_BLOCK_BEGIN
+    asm volatile (
+        // ---- constants: already packed, one load each ----
+        "fld       ft3, 0(%[k])         \n"     // ONES
+        "fld       ft4, 8(%[k])         \n"     // ZEROS
+        "fld       ft5, 16(%[k])        \n"     // K1
+        "fld       ft6, 24(%[k])        \n"     // K2
+        "fld       ft7, 32(%[k])        \n"     // V_th
+
+        // ---- block loop: reset the four membranes ----
+    "1:  fmv.d     fs0, ft4             \n"     // V0 = 0
+        "fmv.d     fs1, ft4             \n"     // V1 = 0
+        "fmv.d     fs2, ft4             \n"     // V2 = 0
+        "fmv.d     fs3, ft4             \n"     // V3 = 0
+
+        // ---- timestep loop: 8 rows x 4 chains, replayed by the sequencer ----
+        "frep.o    %[tm1], 32, 0, 0     \n"     // the 32 below, TIMESTEPS times
+        "vfmul.s   fs4, fs0, ft5        \n"     // H = V*K1
+        "vfmul.s   fs5, fs1, ft5        \n"
+        "vfmul.s   fs6, fs2, ft5        \n"
+        "vfmul.s   fs7, fs3, ft5        \n"
+        "vfmac.s   fs4, ft0, ft6        \n"     // H += X*K2   (pops SSR0)
+        "vfmac.s   fs5, ft0, ft6        \n"
+        "vfmac.s   fs6, ft0, ft6        \n"
+        "vfmac.s   fs7, ft0, ft6        \n"
+        "vfsub.s   fs8,  fs4, ft7       \n"     // D = H - V_th
+        "vfsub.s   fs9,  fs5, ft7       \n"
+        "vfsub.s   fs10, fs6, ft7       \n"
+        "vfsub.s   fs11, fs7, ft7       \n"
+        "vfsgnjn.s fa0, ft3, fs8        \n"     // M = -sign(D)
+        "vfsgnjn.s fa1, ft3, fs9        \n"
+        "vfsgnjn.s fa2, ft3, fs10       \n"
+        "vfsgnjn.s fa3, ft3, fs11       \n"
+        "vfsgnj.s  fs8,  ft3, fs8       \n"     // D = +sign(D)
+        "vfsgnj.s  fs9,  ft3, fs9       \n"
+        "vfsgnj.s  fs10, ft3, fs10      \n"
+        "vfsgnj.s  fs11, ft3, fs11      \n"
+        "vfmax.s   ft1, fs8,  ft4       \n"     // S = max(+sign,0)  (pushes SSR1)
+        "vfmax.s   ft1, fs9,  ft4       \n"
+        "vfmax.s   ft1, fs10, ft4       \n"
+        "vfmax.s   ft1, fs11, ft4       \n"
+        "vfmax.s   fa0, fa0, ft4        \n"     // M = 1 - S
+        "vfmax.s   fa1, fa1, ft4        \n"
+        "vfmax.s   fa2, fa2, ft4        \n"
+        "vfmax.s   fa3, fa3, ft4        \n"
+        "vfmul.s   fs0, fs4, fa0        \n"     // V = H*M   (hard reset)
+        "vfmul.s   fs1, fs5, fa1        \n"
+        "vfmul.s   fs2, fs6, fa2        \n"
+        "vfmul.s   fs3, fs7, fa3        \n"
+
+        "addi      %[nblk], %[nblk], -1 \n"
+        "bnez      %[nblk], 1b          \n"
+        :   [nblk]"+&r"(blk)
+        :   [tm1]"r"(TIMESTEPS - 1), [k]"r"(k)
+        :   "memory",
+            "ft3", "ft4", "ft5", "ft6", "ft7",
+            "fs0", "fs1", "fs2",  "fs3",  "fs4", "fs5", "fs6", "fs7",
+            "fs8", "fs9", "fs10", "fs11",
+            "fa0", "fa1", "fa2",  "fa3"
+    );
+    __rt_sssr_wait_done(1);
+    __RT_SSSR_BLOCK_END
+}
+
+// ---------------------------------------------------------------------------
+//  Plain C reference (any dtype via LANE_T)
+// ---------------------------------------------------------------------------
+// Timestep stride is the whole row (NEURONS lanes), not the slice.
 static void __attribute__((noinline)) lif_update_c(
     const double * const x,
     double * const       s,
-    uint32_t const       words
+    uint32_t const       words,
+    const double * const k
 ) {
     const LANE_T * const xl = (const LANE_T *)x;
     LANE_T * const       sl = (LANE_T *)s;
     uint32_t const       n  = words * SIMD_COLS;   // lanes this core owns
+    (void)k;                                       // constants are literals here
 
     for (uint32_t i = 0; i < n; ++i) {
         LANE_T v = (LANE_T)0.0;

@@ -6,10 +6,9 @@
 //
 //     y[s][c] = kappa[c] * x[s][c] + lambda[c]
 //
-// kappa and lambda are derived on the host from the five trained tensors
-// (gamma, beta, running_mean, running_var, eps) and, where the conv feeding
-// this BN carries a bias, from that bias too - datagen.py does the fold and
-// documents both formulas. The kernel never sees gamma or sqrt().
+// kappa/lambda are derived on the host from the five trained BN tensors
+// (and any conv bias). datagen.py does the fold. The kernel never sees
+// gamma or sqrt(). See kernels.md for the fold formulas and measurements.
 //
 
 #pragma once
@@ -17,14 +16,12 @@
 #include <stdint.h>
 #include "runtime.h"
 
-// Every kernel takes (x, y, kl, blocks) with x and y already offset to this
-// core's channel slice and kl to its slice of the table.
+// Every kernel takes (x, y, kl, blocks) with x/y offset to this core's
+// channel slice and kl to its table slice.
 //   blocks = CWORDS_PER_CORE * SITES / UNROLL
 //
-// The dense kernels need the [site][channel] grid macros (CWORDS,
-// CWORDS_PER_CORE, SITES). A caller that only wants the CSR->CSR kernels below
-// -- sla/bn with layout=csr, or sla/conv1x1's fuse_bn path -- does not emit
-// them, so the dense block is compiled only where CWORDS is defined.
+// The dense block needs CWORDS and is fenced behind #ifdef CWORDS so
+// CSR-only callers (sla/conv1x1 fuse_bn) can include this header.
 #ifdef CWORDS
 
 // ---------------------------------------------------------------------------
@@ -152,12 +149,8 @@ static inline void bn_apply_fp64(
 // ---------------------------------------------------------------------------
 //  Plain C reference
 // ---------------------------------------------------------------------------
-// The same map written the obvious way. Kept for debugging and to measure what
-// the assembly buys -- the honest baseline. Works in every dtype: LANE_T comes
-// from data.h.
-//
-// It reads the same group-interleaved kl table the assembly does, so the layout
-// is exercised by this path too rather than only by the streams.
+// Same map in plain C for debugging and as a baseline. Reads the same
+// interleaved kl table the assembly does, so the layout is exercised here too.
 static void __attribute__((noinline)) bn_apply_c(
     const double * const x,
     double * const       y,
@@ -188,64 +181,30 @@ static void __attribute__((noinline)) bn_apply_c(
     (void)blocks;
 }
 
-#endif  // CWORDS -- the dense [site][channel] BN block
+#endif  // CWORDS, the dense [site][channel] BN block
 
 // ===========================================================================
 //  CSR -> CSR: pattern-preserving BatchNorm over the stored nonzeros
 // ===========================================================================
-// The affine map y = kappa[c]*x + lambda[c] applied only to the entries a CSR
-// carries, ptr and idcs are unchanged, only vals. Used when the whole
-// conv/BN/LIF path is kept in CSR (the conv1x1 fuse_bn path, and sla/lif_csr
-// downstream) so the expensive dense->CSR compaction happens once, up front.
+// y = kappa[c]*x + lambda[c] over the CSR vals only; ptr/idcs are unchanged.
+// CSR vals are flat scalar lane values (one channel each). To use the packed
+// FPU, kappa/lambda per nonzero are gathered into an interleaved stream first
+// (bn_csr_expand_*), then the apply streams vfmul + vfadd like the dense body.
+// nnz is padded to SIMD_COLS * NUM_WORKERS; pad lanes are never copied out.
 //
-// The vals of such a CSR are flat scalar lane values (one channel each), not
-// SIMD words -- csr_idcs[k] is the channel of csr_vals[k]. To use the packed
-// FPU the kappa/lambda for each nonzero are gathered into a scratch buffer
-// first, de-scattering the channel axis so 4 consecutive nonzeros form one
-// word. The gather is plain integer+load work (bn_csr_gather); the arithmetic
-// then streams exactly like bn_apply above -- one kappa/lambda stream shared,
-// two roundings (vfmul then vfadd), the golden mirroring both.
-//
-// nnz is padded to a multiple of SIMD_COLS by the caller (datagen emits
-// NNZ_PAD and zero-fills); the padding lanes compute lambda[0] and are never
-// copied out.
-//
-// ---------------------------------------------------------------------------
-//  Where the kappa/lambda stream comes from: `kl_source` in params.json
-// ---------------------------------------------------------------------------
-// Both sources produce the *same* interleaved stream, so bn_csr_apply_* below
-// is identical either way and only the provenance differs:
-//
-//   host    datagen emits it, already gathered. Measures the arithmetic alone.
-//           Ships 2*nnz lane values, which grows with the problem -- it is a
-//           reference, not a deployment.
-//   expand  built on-chip by bn_csr_expand_* from O(CHANNELS) tables, timed as
-//           its own stage. This is the deployable one.
-//
-// Layout, per group of SIMD_COLS nonzeros: SIMD_COLS kappa lanes (one word)
-// then SIMD_COLS lambda lanes (one word) -- the body's pop order.
+// `kl_source` in params.json: "host" ships the gathered stream from datagen
+// (measures arithmetic alone), "expand" builds it on-chip from O(CHANNELS)
+// tables (the deployable path). Both produce the same stream, so the apply
+// kernels are identical either way.
 
 // ---------------------------------------------------------------------------
 //  expand: gather table[idcs[k]] and pack SIMD_COLS of them per word
 // ---------------------------------------------------------------------------
-// One indirect SSR reads the table, the body packs, and the write stream steps
-// *two* words at a time so calling this twice -- once for kappa into word 2g,
-// once for lambda into word 2g+1 -- interleaves into the layout above.
-//
-// The tables are fp64, not the lane dtype, and that is forced: the indirect SSR
-// forms its address as base + idx*8 bytes (snitch_ssr_indirector.sv scales by
-// the data width, which is why lif_csr_expand passes shift 0), so a 2-byte fp16
-// entry is not addressable. datagen widens the *already lane-rounded* fold to
-// double, so fp64 -> fp32 -> fp16 through fcvt/vfcpk is exact and the host and
-// expand sources agree bit for bit -- no double-rounding gap.
-// Cost: CHANNELS*8 B per table (6 kB at 768) against the host form's 2*nnz
-// lane values. That trade -- O(channels) resident plus a pass, or O(nnz)
-// shipped -- is the whole point of the knob.
-//
-// The body is sm_pack_*'s, with an indirect read in place of the affine one, so
-// it freps: everything in it is FP. Splits over nonzero groups exactly as the
-// apply does -- disjoint ranges, no running total, so unlike a CSR compaction
-// this parallelises for free.
+// Indirect SSR reads table[idcs[k]], body packs to lane width, write stream
+// steps two words so calling twice (kappa into 2g, lambda into 2g+1)
+// interleaves them. Tables are fp64 because the indirect SSR addresses 8-byte
+// words only (snitch-platform.md). datagen widens the lane-rounded fold back
+// to double so the fcvt/vfcpk conversion is exact.
 
 // 4x __fp16
 static inline void bn_csr_expand_fp16x4(
@@ -419,11 +378,8 @@ static inline void bn_csr_apply_fp64(
     __RT_SSSR_BLOCK_END
 }
 
-// Plain-C reference: the same map written in whatever lane
-// type data.h names. Same two roundings as the streamed body, and it takes the
-// *same signature*  (x, y, kl, words) 
-// It reads the interleaved kl stream the streamed kernels read, so the layout is
-// exercised by this path too rather than only by the SSRs.
+// Plain-C reference. Same signature and same interleaved kl stream as the
+// streamed kernels, so the layout is exercised by this path too.
 static void __attribute__((noinline)) bn_csr_apply_c(
     const double * const x_vals,
     double * const       y_vals,
