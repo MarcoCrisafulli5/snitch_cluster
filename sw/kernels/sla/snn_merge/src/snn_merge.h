@@ -2,31 +2,22 @@
 // Licensed under the Apache License, Version 2.0, see LICENSE for details.
 // SPDX-License-Identifier: Apache-2.0
 //
-// The whole attention half-product in one header: K -> K^T -> CSR -> K^T @ V.
+// The attention half-product and the conv that feeds it: K -> CSR -> K^T @ V.
 //
 //     res = K^T V,   K, V binary [seq, hd],   res [hd, hd]
 //
-// fp64 and scalar throughout (one element per 64-bit word, no lane packing) so
-// that every stage can be compared at atol = 0 and the dataflow is the only
-// thing under test. Lane packing, alpha and the LIF belong to the kernels this
-// one is a scaffold for -- see notes/kernels.md.
+//   sm_conv1x1_fp64  x (CSR, byte-offset idx) @ W -> [site, cout]  (stage A)
+//   sm_to_csr        dense (strided) -> vals / idcs / ptrs         (stage 1)
+//   sm_pack_*        fp64 -> OUT_LANES lanes per word              (stage 1b)
+//   sm_spmm_*        CSR @ dense -> dense, two forms               (stage 2)
 //
-// Three kernels, in pipeline order:
+// The CSR lands on K^T, not on V: a CSR-times-dense kernel walks the sparse
+// operand's *rows*, so the sparse matrix has to be the left one.
 //
-//   sm_transpose   dense [rows, cols] -> dense [cols, rows]      (step B)
-//   sm_to_csr      dense (strided) -> vals / idcs / ptrs         (step C)
-//   sm_spmm        CSR @ dense -> dense                          (step D)
-//
-// Why the CSR lands on K^T and not on V: a CSR-times-dense kernel walks the
-// sparse operand's *rows* and accumulates whole rows of the dense operand, so
-// the sparse matrix has to be the left one. res = K^T V therefore wants K^T in
-// CSR and V dense, which is exactly the a_vals/b_vals split sla/snn takes.
-//
-// sm_to_csr takes explicit row/column strides, so step B and step C can also be
-// *fused*: reading K with row_stride = 1, col_stride = hd walks K^T without
-// ever materialising it. That is the same "a permute is a configuration, not a
-// kernel" point notes/shape-ops.md makes, and main.c runs both ways so the
-// difference is a measured number rather than an assertion.
+// sm_to_csr takes explicit row/column strides, so the transpose is fused into
+// the read -- (row_stride, col_stride) = (1, hd) walks K^T without
+// materialising it (notes/shape-ops.md: a permute is a configuration, not a
+// kernel). K and stage 1 stay fp64; only V and the result pack.
 
 #pragma once
 
@@ -35,27 +26,23 @@
 #include "snn.h"       // sla/snn/src, on the include path via app.mk
 
 // Every frep here repeats a matrix dimension's worth of times, far below the
-// 2^16 one frep can express (snitch_sequencer.sv, LoopIterBits = 16), so none
-// of them needs to be issued in chunks the way a long copy does.
+// 2^16 an frep can express (notes/snitch-platform.md), so none needs chunking.
 
 // ---------------------------------------------------------------------------
-//  Step C -- dense -> CSR
+//  Stage 1 -- dense -> CSR
 // ---------------------------------------------------------------------------
-// Emits the a_vals / a_idcs / a_ptrs triple sla/snn and sla/csrmv already read:
-// scipy indptr of length rows+1 with a leading 0, uint16 column indices
-// ascending within a row, fp64 values.
+// Emits the a_vals / a_idcs / a_ptrs triple sla/snn and sla/csrmv read: scipy
+// indptr of length rows+1 with a leading 0, uint16 column indices ascending
+// within a row, fp64 values.
 //
-// `row_stride` / `col_stride` are in elements, so the source can be any 2D view:
-//   row-major [rows, cols]     -> (cols, 1)
+// `row_stride` / `col_stride` are in elements, so the source is any 2D view:
+//   row-major [rows, cols]        -> (cols, 1)
 //   its transpose, unmaterialised -> (1, rows)
 //
-// The dense read streams, but the compaction itself cannot be frep'd: testing a
-// value for zero writes the *integer* register file, and snitch_sequencer.sv
-// excludes instructions that sync between the integer and float pipelines from
-// FREP. So the body is a scalar loop with one fmv.d pop per element.
-//
-// Single-core by construction -- a_ptrs is a running total across rows, so
-// splitting it needs a prefix sum over per-core counts.
+// The dense read streams, but the compaction cannot be frep'd -- testing for
+// zero writes the integer regfile, which FREP excludes
+// (notes/snitch-platform.md) -- so the body is a scalar loop, one fmv.d pop per
+// element. Single-core: a_ptrs is a running total across rows.
 //
 // Returns nnz. `a_idcs` is uint16, so cols must be < 65536.
 static inline uint32_t sm_to_csr(
@@ -79,10 +66,9 @@ static inline uint32_t sm_to_csr(
     uint32_t nnz = 0;
 
     __RT_SSSR_BLOCK_BEGIN
-    // The popped element needs a register the SSRs do not own. Left to pick for
-    // itself the compiler may well choose ft0, and `fmv.d ft0, ft0` under an
-    // enabled read stream pops one element and throws it away -- every
-    // subsequent value would be off by one, silently.
+    // The pop destination must be a register the SSRs do not own: ft0 would
+    // make `fmv.d ft0, ft0` pop an extra element and discard it, silently
+    // shifting everything after it (notes/snitch-platform.md).
     register double x asm("ft3");
     for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t c = 0; c < cols; ++c) {
@@ -100,8 +86,7 @@ static inline uint32_t sm_to_csr(
     return nnz;
 }
 
-// Plain-C reference, for the same reason: it isolates what streaming buys on a
-// loop whose body cannot be frep'd anyway.
+// Plain-C reference: isolates what streaming buys on a loop that cannot frep.
 static inline uint32_t sm_to_csr_c(
     const double * const src,
     uint32_t const       rows,
@@ -132,38 +117,26 @@ static inline uint32_t sm_to_csr_c(
 // ===========================================================================
 //  Lane packing, and the packed product
 // ===========================================================================
-// Why only V and the result are packed, and K is not.
+// Only V and the result pack. K is [seq][hd] with hd innermost, so a packed
+// word holds LANES adjacent *channels* and K^T's rows are channels: the
+// transpose moves the lane axis from innermost to outermost, a class-C repack
+// no stride can express (notes/shape-ops.md), so sm_to_csr cannot read K^T out
+// of a packed K.
 //
-// K is [seq][hd] with hd innermost, so a packed word holds LANES adjacent
-// *channels* -- and K^T's rows are channels. Transposing therefore moves the
-// lane axis from innermost to outermost, which is a class-C repack
-// (notes/shape-ops.md): not a stride change, so sm_to_csr cannot read K^T out
-// of packed K the way it reads it out of fp64 K. K and stage 1 stay fp64.
+// The product has no such problem -- it accumulates whole rows,
+// res[r][:] += V[a_idcs[k]][:], and a row is a row whatever is packed inside
+// it, so the same three streams carry LANES times as many elements per word.
+// Measurements per width are in notes/kernels.md.
 //
-// V and the result have no such problem. The product accumulates *whole rows*
-// of V into whole rows of res --
-//
-//     res[r][:] += V[a_idcs[k]][:]
-//
-// -- and a row is a row whatever is packed inside it, so the same three streams
-// carry LANES times as many elements per word. That is where the arithmetic is:
-// stage 2 was 49% of the pipeline, and res goes from hd*hd doubles (73.7 kB at
-// hd = 96) to a quarter of that in fp16x4, which is what buys the headroom for
-// bigger shapes.
-//
-// The packed kernels are **fadd-only**. K^T comes from a LIF, so every nonzero
-// is exactly 1.0 and the multiply is the identity -- the same reasoning that
-// makes sla/snn's inner kernels fadd-only and leaves its a_vals unread.
-// datagen.py asserts the values really are all 1.0. The fp64 kernel above keeps
-// its fmadd and stays general; the asymmetry is deliberate and this is the note
-// that says so.
+// All the packed kernels are **fadd-only**: K^T is a LIF's output, so every
+// nonzero is exactly 1.0 and the multiply is the identity (datagen.py asserts
+// it). Same reasoning as sla/snn's inner kernels, which leave a_vals unread.
 
 // ---------------------------------------------------------------------------
 //  fp64 -> 2x fp32
 // ---------------------------------------------------------------------------
 // `n` source doubles -> n/2 packed words. vfcpka.s.s builds one word from two
-// fp32 sources, so the body is two converts, one pack and one push. All FP, so
-// it freps: nothing here syncs to the integer pipeline.
+// fp32 sources: two converts, one pack, one push. All FP, so it freps.
 static inline void sm_pack_fp32x2(
     const double * const src,
     double * const       dst,
@@ -196,10 +169,10 @@ static inline void sm_pack_fp32x2(
 // ---------------------------------------------------------------------------
 //  fp64 -> 4x fp16
 // ---------------------------------------------------------------------------
-// vfcpk*.h.s takes fp32 sources, so each lane is converted first. Two packs per
-// word: vfcpka fills lanes 0-1, vfcpkb lanes 2-3 of the *same* register, which
-// is why the word is assembled in ft3 and pushed separately -- writing ft1
-// twice would push two words.
+// vfcpk*.h.s takes fp32 sources, so each lane converts first. Two packs per
+// word -- vfcpka fills lanes 0-1, vfcpkb lanes 2-3 of the *same* register -- so
+// the word is assembled in ft3 and pushed once: writing ft1 twice pushes two
+// words.
 static inline void sm_pack_fp16x4(
     const double * const src,
     double * const       dst,
@@ -235,8 +208,8 @@ static inline void sm_pack_fp16x4(
 // ---------------------------------------------------------------------------
 //  Packed product: 2x fp32
 // ---------------------------------------------------------------------------
-// One output row, `words` 64-bit words wide (= cols/2 lanes). Same three-stream
-// shape as sm_spmm_row, one vfadd.s per word instead of one fmadd.d per lane.
+// One output row, `words` 64-bit words wide (= cols/2 lanes). Three streams:
+// V's row in, res_row in, res_row out; one vfadd.s per word.
 static inline void sm_spmm_row_fp32x2(
     const double * const   b,
     uint32_t const         words,
@@ -344,10 +317,9 @@ static inline void sm_spmm_fp16x4(
 // ---------------------------------------------------------------------------
 //  fp64 "packing": a straight copy
 // ---------------------------------------------------------------------------
-// One lane per word, so there is nothing to pack -- but the pipeline still has
-// a pack stage, and giving fp64 a real kernel here is what keeps main.c's call
-// site unconditional. It also prices the stage honestly: the fp64 build pays a
-// copy the packed builds pay a convert for.
+// Nothing to pack at one lane per word, but the stage exists in every build, so
+// fp64 gets a real kernel: main.c's call site stays unconditional and the stage
+// is priced honestly (a copy where the packed builds pay a convert).
 static inline void sm_pack_fp64(
     const double * const src,
     double * const       dst,
@@ -372,8 +344,8 @@ static inline void sm_pack_fp64(
     __RT_SSSR_BLOCK_END
 }
 
-// Plain-C pack, in whatever lane type data.h names. Converting through double
-// is what the hardware does too (fcvt.s.d then vfcpk), so the rounding matches.
+// Plain-C pack, in whatever lane type data.h names. It converts through double
+// as the hardware does (fcvt.s.d then vfcpk), so the rounding matches.
 static void __attribute__((noinline)) sm_pack_c(
     const double * const src,
     double * const       dst,
@@ -386,9 +358,8 @@ static void __attribute__((noinline)) sm_pack_c(
 // ---------------------------------------------------------------------------
 //  Unpacked product: fp64, one lane per word
 // ---------------------------------------------------------------------------
-// The same fadd-only shape as the packed kernels so every variant shares one
-// signature. K^T's nonzeros are all 1.0 (it is a LIF's output), so the multiply
-// is the identity and fadd.d is the whole inner loop.
+// The same fadd-only shape as the packed kernels, so every variant shares one
+// signature.
 static inline void sm_spmm_row_fp64(
     const double * const   b,
     uint32_t const         words,
@@ -441,7 +412,7 @@ static inline void sm_spmm_fp64(
 
 // Plain-C product, in lanes rather than words so it is dtype-agnostic. Same
 // accumulation order as the streamed kernels -- nonzero by nonzero, lane by
-// lane -- which is what lets the goldens be compared at atol = 0.
+// lane -- which is what lets both be checked against one golden at atol = 0.
 static void __attribute__((noinline)) sm_spmm_c_lanes(
     const uint16_t * const a_idcs,
     const uint16_t * const a_idcs_b,
@@ -471,50 +442,35 @@ static void __attribute__((noinline)) sm_spmm_c_lanes(
 // ---------------------------------------------------------------------------
 //  The inner-product form: sla/snn's kernels, over the whole of B
 // ---------------------------------------------------------------------------
-// Everything above walks the sparse operand's nonzeros in the *outer* loop and
-// freps over a row of B. sla/snn does the opposite -- it freps over the CSR
-// row's nonzeros and gathers B through an indirect SSR -- and which one wins is
-// set entirely by which of those two counts is larger (PLAN.md S-F3). Having
-// both here, against the same goldens and in the same binary, is what turns
-// that into a measurement instead of an argument.
+// The kernels above walk the nonzeros in the *outer* loop and frep over a row
+// of B. sla/snn does the opposite -- frep over the CSR row's nonzeros, gather B
+// through an indirect SSR -- and which wins is set by which count is larger:
 //
 //     row-accumulate  frep = words       arm 3 streams + drain, per nonzero
 //     inner-product   frep = nnz/row     arm 1 stream, per call
 //
+// PLAN.md S-F3 has the cost model and the measured points. Both forms live in
+// the same binary against the same goldens, so the choice is a measurement.
+//
 // snn.h's `__sla_inl_issr_sm16_dv_innerp_d_fadd*` already multiply a CSR by a
-// dense operand -- just a *one-word-wide* one. `dv` is the name for that: one
-// 64-bit register holds the whole result of a row, i.e. SIMD_COLS columns. The
-// `dm` kernels below sweep the full matrix by advancing the B base and the
-// result base one word at a time, `b_cols_words` times.
+// dense operand, just a *one-word-wide* one (`dv`: one 64-bit register holds a
+// row's whole result, i.e. SIMD_COLS columns). The `dm` wrappers below sweep
+// the full matrix by advancing the B and result bases one word at a time,
+// `b_cols_words` times. **They do not touch the kernels** -- it is an outer
+// loop, ~5 instructions per (row range, column word) against a frep of nnz.
+// Folding it into an affine dimension nested inside the indirect one is
+// PLAN.md S7: worth ~3% here, and it needs undocumented RTL semantics.
 //
-// **The kernels themselves are not touched.** This is an outer loop and
-// nothing else: each pass re-arms one SSR and re-walks the index list, which
-// costs ~5 instructions per (row range, column word) against a frep of nnz.
-// The alternative -- one arm and an affine dimension nested inside the
-// indirect one -- is worth ~3% here and needs RTL semantics the runtime
-// headers do not state, so it is PLAN.md S7 and not this.
-//
-// ---------------------------------------------------------------------------
-//  Why the indices are pre-scaled instead of shifted
-// ---------------------------------------------------------------------------
-// The indirect SSR forms its address as `b_vals + (idx << b_shift)` in 64-bit
-// words, so a B whose row is not a power-of-two number of words cannot be
-// addressed by the shift at all. Ours never is: hd = 96 gives 96 / 48 / 24
-// words at fp64 / fp32x2 / fp16x4.
-//
-// So `b_shift` stays 0 -- the exact configuration sla/snn runs and verifies --
-// and the *index* carries the row stride instead: `a_idcs_b[k] = a_idcs[k] *
-// words`. One O(nnz) integer pass, amortised over every column word and both
-// operands, and it removes the power-of-two constraint entirely rather than
-// forcing V to be padded. It costs a uint16 range check, which datagen.py
-// enforces: `(cols - 1) * words` must fit 16 bits.
-//
-// a_idcs is kept as the true column index, because that is what stage 1's
-// golden checks and what the CSR contract means. The scaled array is a second,
-// separately verified view of it.
+// The indirect SSR addresses B as `b_vals + (idx << b_shift)` in 64-bit words,
+// which cannot express a row that is not a power-of-two number of words -- ours
+// never is (96 / 48 / 24 at fp64 / fp32x2 / fp16x4). So `b_shift` stays 0, the
+// configuration sla/snn verifies, and the row stride rides in a second index
+// array instead: `a_idcs_b[k] = a_idcs[k] * words`, bounded by uint16 (options
+// and the trade in decisions.md). `a_idcs` stays the true column index, which
+// is what stage 1's golden checks.
 
-// Scale CSR column indices into B-row word offsets. Integer work, so no frep:
-// snitch_sequencer.sv excludes anything that syncs to the integer pipeline.
+// Scale CSR column indices into B-row word offsets. Integer work, so no frep
+// (notes/snitch-platform.md).
 static inline void sm_scale_idcs(
     const uint16_t * const src,
     uint16_t * const       dst,
@@ -525,11 +481,10 @@ static inline void sm_scale_idcs(
         dst[k] = (uint16_t)((uint32_t)src[k] * words);
 }
 
-// -- the dense-matrix kernels, one per lane width ---------------------------
-// Signature is snn.h's `dv` signature with `b_cols_words` inserted after
-// b_shift, matching how `__sla_inl_issr_sm8_dm_bstatic` carries `res_maj_len`.
-// `a_vals` is unused, as it is in the `dv` kernels: K^T is a LIF's output so
-// every nonzero is exactly 1.0 and the product is fadd-only.
+// -- the dense-matrix wrappers, one per lane width --------------------------
+// snn.h's `dv` signature with `b_cols_words` inserted after b_shift, matching
+// how `__sla_inl_issr_sm8_dm_bstatic` carries `res_maj_len`. `a_vals` is unused
+// here as in the `dv` kernels -- the product is fadd-only.
 
 static inline void __sla_inl_issr_sm16_dm_innerp_d_fadd(
     double *   a_vals,
@@ -583,12 +538,11 @@ static inline void __sla_inl_issr_sm16_dm_innerp_d_fadd_simd16(
 }
 
 // -- bound to KTYPE_SPMM, so they carry the row-accumulate signature --------
-// `a_ptrs + r0` is what the dv kernels want: they read a_ptrs[0] as the
-// pre-pointer of their first row, exactly as cluster_spmv.h hands them
-// `info->rowptrs + (r_scoop - 1)`. `words` is both B's row stride (already
-// baked into a_idcs_b) and the result's, so it is passed as res_stride too.
-// The `r1 <= r0` guard matters: a zero-length row range would make the kernel
-// read a_ptrs[0] and a_ptrs[0] as its own end pointer and fall through.
+// `a_ptrs + r0`: the dv kernels read a_ptrs[0] as the pre-pointer of their
+// first row, as cluster_spmv.h hands them `info->rowptrs + (r_scoop - 1)`.
+// `words` is B's row stride (already baked into a_idcs_b) and the result's, so
+// it is passed as res_stride too. The `r1 <= r0` guard is load-bearing: on an
+// empty row range the kernel would read a_ptrs[0] as its own end pointer.
 
 static inline void sm_spmm_innerp_fp64(
     const uint16_t * const a_idcs,
@@ -649,37 +603,29 @@ static inline void sm_spmm_innerp_fp16x4(
 //
 // x_for_qkv is binary, so the multiply vanishes and the conv is a sum of the
 // weight rows the active input channels select -- sla/conv1x1's kernel, and
-// sla/snn's fadd-only idiom before it. W is stored cin-major so one active
+// sla/snn's fadd-only idiom before it. W is stored cin-major, so one active
 // channel selects one contiguous COUT-long row.
 //
-// **Why this is not conv1x1.h.** That kernel turns a channel index into a row
-// address with a single `slli`, which needs a W row to be a power-of-two number
-// of bytes; its datagen enforces it and refuses this shape. Here cout is
-// head_dim = 96, so a row is 768 B in fp64 (384 in fp32x2, 192 in fp16x4) --
-// never a power of two, in any lane width. Rather than pad the row to 1024 B
-// and pay 33% on the buffer that already sets the cin ceiling, the index list
-// arrives **pre-scaled to byte offsets** and the shift disappears: `add` alone
-// forms the address. That is the same trick a_idcs_b plays for the product's
-// indirect SSR above -- put the stride in the index, where it costs nothing,
-// rather than in the address arithmetic, where it costs an instruction per
-// nonzero. datagen.py's csr_rows() builds the offsets and ROW_BYTES is the
-// scale, asserted against COUT_WORDS in main.c so the two cannot drift.
+// **This is not conv1x1.h**: that kernel forms a row address with one `slli`,
+// which needs a power-of-two W row, and cout = head_dim = 96 gives 768 B (384 /
+// 192 packed) in every lane width. Instead the index list arrives **pre-scaled
+// to byte offsets** and `add` alone forms the address -- the same trick as
+// a_idcs_b above. Options and the cost of the duplication are in decisions.md;
+// datagen.py's csr_rows() builds the offsets, ROW_BYTES is the scale, and
+// main.c asserts it against COUT_WORDS.
 //
 // Registers, as conv1x1.h documents them: fs0..fs7 are the ACC_WORDS
 // accumulators, live across the whole row loop; ft3..ft10 take the loaded
 // weight words; t0 is the row address, t1 the index cursor, t2 the row counter.
-// ft0..ft2 are left alone -- this kernel arms no streams, but staying off the
-// SSR-mapped registers keeps it composable with a stage that does. Loads issue
-// as a block before the adds so the dependency distance is ACC_WORDS.
+// ft0..ft2 are left free so the kernel composes with a stage that arms streams.
+// Loads issue as a block before the adds, so the dependency distance is
+// ACC_WORDS. Register-resident accumulators are why cout is swept in NTILES
+// passes, each re-reading the site's index list, and why ACC_WORDS wants to be
+// as large as the register file allows.
 //
-// The accumulators live in registers for the whole row loop, so cout is swept
-// in NTILES passes and each pass re-reads the site's index list. That is the
-// price of register accumulators, and it is why ACC_WORDS wants to be as large
-// as the register file allows.
-//
-// Empty sites must still emit zeros and must not enter the row loop: it is
-// bottom-tested, so z = 0 wraps the counter into 2^32 iterations. datagen.py
-// forces site 0 empty precisely so that guard is exercised on every run.
+// Empty sites emit zeros and must not enter the row loop: it is bottom-tested,
+// so z = 0 wraps the counter to 2^32 iterations. datagen.py forces site 0 empty
+// so the guard is exercised on every run.
 
 // Zero one output tile, for a site with no active input channels.
 static inline void sm_conv_zero_tile(double * const ot) {
@@ -755,10 +701,9 @@ static void __attribute__((noinline)) sm_conv1x1_fp64(
     }
 }
 
-// The plain-C reference. It does not tile -- it walks cout contiguously --
-// because tiling changes no element's summation order, so both orders must
-// produce the identical golden and the difference is a free check on the
-// tiling arithmetic.
+// Plain-C reference. It walks cout contiguously rather than tiling: tiling
+// changes no element's summation order, so both must produce the identical
+// golden and the difference is a free check on the tiling arithmetic.
 static void __attribute__((noinline)) sm_conv1x1_c(
     const double * const   w,
     const uint32_t * const idx,

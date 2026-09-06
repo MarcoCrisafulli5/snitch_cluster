@@ -8,119 +8,87 @@
 #
 #   A   pre_k = W_k(x_for_qkv), pre_v = W_v(x_for_qkv)   1x1 convs
 #   B   pre_* = kappa*pre_* + lambda                     BN, in place
-#   0a  k = LIF(pre_k)    [T, NEURONS] spikes            (step 0a)
-#   0b  v = LIF(pre_v)    [T, NEURONS] spikes            (step 0b)
-#   1   K^T -> CSR, transpose folded into the read strides  (step C)
-#   2   res = K^T @ V                                      (step D)
+#   0a  k = LIF(pre_k)    [T, NEURONS] spikes
+#   0b  v = LIF(pre_v)    [T, NEURONS] spikes
+#   1   K^T -> CSR, transpose folded into the read strides
+#   2   res = K^T @ V
 #
-# x_for_qkv is loaded **once** and both convs read it: q/k/v share one input in
-# MS_SSA_Conv, so the spike structure is decoded once and two weight streams run
-# against it (PLAN.md C3). It arrives already compacted to (ptr, byte-offset
-# idx) -- the host does that, on-chip compaction is a separate open item.
+# x_for_qkv is loaded **once** and both convs read it (PLAN.md C3). It arrives
+# already compacted to (ptr, byte-offset idx): on-chip compaction is a separate
+# open item. Every stage join is a reinterpretation of one buffer rather than a
+# copy -- notes/kernels.md has both identities -- so the chain moves data
+# exactly twice, one DMA in and one DMA out.
 #
-# The join between the LIF and the matmul is free, and that is the point of
-# chaining them here. The LIF's output is [T][NEURONS] with NEURONS = N*d, and
-# K is [seq][hd] with seq = T*N and hd = d. Row-major, those are the *same
-# bytes*:
-#
-#   S[t][token*d + c]  ==  K[t*N + token][c]
-#
-# so "reshape the spikes into K" is a reinterpretation of the same buffer, not
-# a kernel and not a copy. The dense transpose that sla/snn_merge used to
-# materialise is likewise gone: sm_to_csr reads K^T straight off K with
-# row_stride = 1, col_stride = hd.
-#
-# The conv/BN front-end joins the same way: the conv's natural output is
-# [site][cout] with cout innermost, which *is* [site][channel] for the BN and
-# [T][NEURONS] for the LIF. One buffer carries all three, and the BN runs in
-# place inside it. So the whole chain moves data exactly twice: one DMA in of
-# (W, kappa/lambda, x), one DMA out of the result.
-#
-# Every golden is computed in fp64 op-for-op in the kernels' order. The LIF is
-# the stage that makes that matter -- it ends in a threshold, so one ULP of
-# drift flips a spike and the hard reset then diverges that neuron's whole
-# trajectory. Two things keep that exact now that the LIF eats BN output rather
-# than a dyadic stimulus:
+# Every golden is computed in fp64, op-for-op in the kernels' order. That
+# matters most at the LIF: it ends in a threshold, so one ULP of drift flips a
+# spike and the hard reset diverges that neuron's whole trajectory. Two things
+# keep it exact:
 #
 #   * every value here is dyadic by construction -- w_scale and the per-column
-#     scales are powers of two, and kappa folds to a power of two (var is
-#     set to 1 - eps and mean to 0), so the conv sums, the BN's multiply-then-add
-#     and the LIF's recurrence are all exact in fp64 -- asserted, not assumed,
-#     by recomputing the front-end in exact rationals (assert_conv_bn_exact);
-#   * LIF_K1 and LIF_K2 must be powers of two, which is asserted below. lif.h
-#     emits `fmadd.d` (one rounding) where lif_step() below writes X*K2 + H
-#     (two). Those agree only because X*K2 is exact -- with an arbitrary K2 the
-#     golden would drift from the kernel and flip spikes. The old dyadic
-#     stimulus hid this; it does not any more.
+#     scales are powers of two, and kappa folds to a power of two (var = 1 - eps,
+#     mean = 0) -- so the conv sums, the BN's multiply-then-add and the LIF's
+#     recurrence are all exact in fp64. assert_conv_bn_exact() proves it by
+#     recomputing the front-end in exact rationals rather than assuming it;
+#   * LIF_K1 and LIF_K2 must be powers of two, asserted below: lif.h emits one
+#     fused `fmadd.d` where lif_step() writes X*K2 + H as two roundings, and
+#     they agree only while X*K2 is exact.
 #
 # ---------------------------------------------------------------------------
 #  The knobs in data/params.json, which carries no comments of its own
 # ---------------------------------------------------------------------------
-#   timesteps     the chunk's time extent, chunk_size in STAtten terms. With
-#   n_tokens      n_tokens = N, seq = timesteps*N is K and V's row count. The
-#   head_dim      real per-(chunk, head) slice is cs=2, N=4, d=96 -> seq=8,
-#                 hd=96, NEURONS = N*d = 384 (notes/statten-reference.md).
-#                 head_dim is also the convs' cout, and seq their site count.
-#   cin           the convs' input channel count. **This is the shape knob that
-#                 is not the real one.** W is [cin, head_dim] per conv and both
-#                 convs are resident, so W costs cin*head_dim*8*2 bytes -- 1536
-#                 B per cin at hd = 96 -- against ~59 KiB of headroom once the
-#                 rest of the pipeline has its buffers. The deployment cin of
-#                 768 is 1.13 MB and needs the streamed, cout-tiled W of
-#                 PLAN.md C2.3; here it is 32 and validate_tcdm_footprint()
-#                 refuses anything that does not fit.
-#   x_period      the shared conv input x_for_qkv, structured rather than
-#   x_active      random so K and V have a closed form: channel ci is active at
-#                 site s iff (ci + s) % x_period < x_active, and **site 0 is
-#                 forced empty**. x_active/x_period is the input density (3/8
-#                 = 0.375, against the measured 0.37 of the real conv input),
-#                 and the empty site is what exercises the kernel's z = 0 guard
-#                 -- the row loop is bottom-tested, so an unguarded empty site
-#                 runs 2^32 iterations.
+#   timesteps     the chunk's time extent (chunk_size in STAtten terms), with
+#   n_tokens      n_tokens = N, so seq = timesteps*N is K and V's row count and
+#   head_dim      NEURONS = N*head_dim. head_dim is also the convs' cout, and
+#                 seq their site count. The real per-(chunk, head) slice is
+#                 cs=2, N=4, d=96 (notes/statten-reference.md).
+#   cin           the convs' input channel count -- **the one shape knob that is
+#                 not the real one.** Both W are resident at cin*head_dim*8 B
+#                 each, i.e. 1536 B per cin at hd = 96, against ~59 KiB of
+#                 headroom; the deployment cin of 768 is 1.13 MB and needs
+#                 PLAN.md C2.3. validate_tcdm_footprint() refuses what will not
+#                 fit.
+#   x_period      x_for_qkv, structured rather than random so K and V have a
+#   x_active      closed form: channel ci is active at site s iff
+#                 (ci + s) % x_period < x_active, and **site 0 is forced
+#                 empty**. x_active/x_period is the input density (3/8 = 0.375
+#                 against the real conv input's measured 0.37); the empty site
+#                 exercises the kernel's z = 0 guard.
 #   w_run         the mock weights, also structured: W_k[ci][d] is nonzero iff
-#   w_scale       (d - ci) mod cin < w_run, with magnitude w_scale * 2^-(d % 3).
-#                 So one active channel contributes a length-w_run run of
-#                 columns and the conv output is a *sliding-window count* of
-#                 the active channels -- closed form, asserted against the
-#                 accumulated golden below. W_v uses the same rule shifted by
-#                 cin/2 so K and V differ and a swapped-branch bug cannot hide.
-#                 w_scale must be a power of two (dyadic, hence exact), and
-#                 w_run should not divide x_period or every window holds the
-#                 same count and the output carries no signal.
-#   bn_beta       BatchNorm. gamma is 1 or 2 by channel and var is set to
-#   eps           1 - eps with mean 0, so the inference fold gives kappa =
-#   conv_bias     gamma and lambda = beta exactly -- dyadic, and the real fold
-#                 formula is still the one that computes them. conv_bias
-#                 selects lambda's formula (q/k/v carry no bias; proj_conv
-#                 does), and bn_beta is the base beta: it sets how far the
-#                 post-BN values sit from v_threshold and so the spike rate,
-#                 which is this app's whole cost driver. Two channels override
-#                 it to plant the edge battery -- see check_front_end_cases().
-#   plain_c       false: the streamed kernels. true: their plain-C references
-#                 *instead* (not in addition -- two [hd, hd] fp64 results do
-#                 not fit the 112 KiB heap at hd = 96). Both builds check
-#                 against the same goldens; the pair gives the speedup, and
-#                 because this lives in params.json rather than a -D flag,
-#                 switching always rebuilds (CLAUDE.md's KTYPE rule).
+#   w_scale       (d - ci) mod cin < w_run, magnitude w_scale * 2^-(d % 3), so
+#                 the conv output is a sliding-window count of the active
+#                 channels -- a closed form, asserted against the accumulated
+#                 golden. W_v shifts the rule by cin/2 so a swapped-branch bug
+#                 cannot hide. w_scale must be a power of two, and w_run must
+#                 not be a multiple of x_period or every window holds the same
+#                 count and the output carries no signal.
+#   bn_beta       BatchNorm. gamma is 1 or 2 by channel, var = 1 - eps and
+#   eps           mean = 0, so the real fold formula lands on kappa = gamma and
+#   conv_bias     lambda = beta exactly. conv_bias selects lambda's formula
+#                 (q/k/v carry none; proj_conv does). bn_beta sets how far the
+#                 post-BN values sit from v_threshold, hence the spike rate --
+#                 this app's whole cost driver. Two channels override it to
+#                 plant the edge battery, see check_front_end_cases().
+#   plain_c       true swaps every streamed kernel for its plain-C reference
+#                 *instead* of it, never in addition: two [hd, hd] fp64 results
+#                 do not fit the 112 KiB heap. Same goldens both ways.
 #   tau           LIF hyperparameters, SpikingJelly LIFNode semantics, as in
 #   v_threshold   sla/lif: H = V*K1 + X*K2, S = (H >= v_threshold), V = H*(1-S).
 #   v_reset       Only v_reset = 0.0 (hard reset) is implemented.
 #   decay_input
-#   spmm_form     which product kernel runs: 'row_accum' freps over a row of
-#                 V and re-arms three streams per nonzero (sm_spmm_*);
-#                 'inner_prod' freps over the CSR row's nonzeros and gathers V
-#                 through one indirect SSR (sla/snn's kernels, swept over every
-#                 column word). Which wins is set by which count is larger --
-#                 PLAN.md S-F3. Both check against the same goldens.
+#   spmm_form     'row_accum' freps over a row of V and re-arms three streams
+#                 per nonzero; 'inner_prod' freps over the CSR row's nonzeros
+#                 and gathers V through one indirect SSR. Which wins is set by
+#                 which count is larger (PLAN.md S-F3); same goldens either way.
+#   out_mode      lane width of V and the result: fp64 / fp32x2 / fp16x4. K, the
+#                 LIF and the compaction stay fp64 -- see SIMD_COLS below.
 #   num_workers   the LIF splits over neuron words, the product over CSR rows.
-#   unroll        4 interleaved membrane chains; neurons must tile
-#                 num_workers*unroll. The BN reuses it as its chain count and
-#                 as the group size of the kappa/lambda table, so it must also
-#                 match the bn.h kernel main.c binds.
+#   unroll        interleaved membrane chains; neurons must tile
+#                 num_workers*unroll. The BN reuses it as its chain count and as
+#                 the kappa/lambda group size, so it must equal BN_CHAINS.
 #   section       dead knob (notes/build-run-measure.md).
 #
-# There is no `seed`: every tensor here is structured, so the data is a function
-# of the shape knobs alone and two runs at the same params are identical.
+# There is no `seed`: every tensor is structured, so the data is a function of
+# the shape knobs alone and two runs at the same params are identical.
 
 import argparse
 from fractions import Fraction
@@ -137,28 +105,26 @@ from snitch.util.sim.data_utils_SNN import (
     validate_tcdm_footprint,
 )
 
-# The LIF and the compaction stay fp64: K is [seq][hd] with hd innermost, so a
-# packed word holds LANES adjacent *channels*, and K^T's rows are channels --
-# transposing moves the lane axis from innermost to outermost, a class-C repack
-# that no stride can express (notes/shape-ops.md). SIMD_COLS is what lif.h reads.
+# The LIF and the compaction stay fp64: a packed K word would hold LANES
+# adjacent channels, and K^T's rows are channels, so the transpose becomes a
+# class-C repack no stride can express (notes/shape-ops.md). SIMD_COLS is what
+# lif.h reads.
 SIMD_COLS = 1
 LANE_T = 'double'
 
-# V and the result are a different matter: the product accumulates whole rows,
-# and a row is a row whatever is packed inside it. out_mode picks that width.
+# V and the result do pack: the product accumulates whole rows, and a row is a
+# row whatever is inside it. out_mode picks the width.
 OUT_MODES = {
     'fp64':   (1, np.float64, 'double'),
     'fp32x2': (2, np.float32, 'float'),
     'fp16x4': (4, np.float16, '__fp16'),
 }
 
-# Which kernel each stage binds to KTYPE, per CLAUDE.md. One knob picks the
-# whole build: streamed kernels, or their plain-C references instead.
+# Which kernel each stage binds to KTYPE, per CLAUDE.md.
 KERNEL_IDS = ['SM_KERNEL_STREAMED', 'SM_KERNEL_PLAIN_C']
 
-# Which product form runs, per PLAN.md S-F3. Independent of out_mode and of
-# plain_c: it selects between two kernels that compute the same thing, so both
-# are checked against the same goldens and the pair is the measurement.
+# Which product form runs (PLAN.md S-F3). Independent of out_mode and plain_c:
+# the two kernels compute the same thing against the same goldens.
 SPMM_FORMS = {
     'row_accum':  'SM_SPMM_ROW_ACCUM',
     'inner_prod': 'SM_SPMM_INNER_PROD',
@@ -167,12 +133,12 @@ SPMM_FORMS = {
 
 # Accumulator registers the conv kernel holds live across its row loop, one
 # 64-bit word each. Eight is what fits beside eight load registers without
-# touching ft0..ft2 -- snn_merge.h's sm_conv1x1_fp64 and sla/conv1x1 agree on it.
+# touching ft0..ft2; sm_conv1x1_fp64 and sla/conv1x1 agree on it.
 ACC_WORDS = 8
 
 # Interleaved chains in bn_apply_fp64, the BN kernel main.c binds. bn.h fixes it
-# per kernel and the kappa/lambda table is laid out in groups of exactly this
-# many words, so `unroll` here is not free -- it must match the kernel.
+# per kernel and lays the kappa/lambda table out in groups of that many words,
+# so `unroll` is not free -- it must match.
 BN_CHAINS = 4
 
 
@@ -180,10 +146,10 @@ def conv_input(cin, sites, period, active):
     """The shared conv input x_for_qkv, [sites, cin] binary.
 
     Channel ci is active at site s iff (ci + s) % period < active, except site
-    0, which is forced empty: an empty site is the kernel's z = 0 path, and an
-    untested guard is not a guard (sla/conv1x1's `empty_sites` knob exists for
-    the same reason). Indices come out ascending within a site, which is the
-    accumulation order the kernel and the golden both use.
+    0, which is forced empty -- the kernel's z = 0 path, and an untested guard
+    is not a guard (sla/conv1x1's `empty_sites` knob exists for the same
+    reason). Indices come out ascending within a site, the accumulation order
+    the kernel and the golden both use.
     """
     ci = np.arange(cin)[None, :]
     s = np.arange(sites)[:, None]
@@ -196,9 +162,8 @@ def csr_rows(x, row_bytes):
     """Binary [sites, cin] -> (ptr, byte-offset idx).
 
     idx holds `ci * row_bytes`, not `ci`: the kernel adds it straight to the W
-    base instead of shifting, because a W row here is head_dim*8 = 768 bytes and
-    a shift needs a power of two. Same trick as a_idcs_b further down -- put the
-    stride in the index and the address arithmetic disappears.
+    base instead of shifting, since a W row is head_dim*8 = 768 B and a shift
+    needs a power of two. Same trick as a_idcs_b below.
     """
     ptr = np.zeros(x.shape[0] + 1, dtype=np.uint32)
     idx = []
@@ -213,13 +178,11 @@ def csr_rows(x, row_bytes):
 def mock_weights(cin, cout, run, scale, shift):
     """W[ci][d] = scale * 2^-(d % 3) if (d - ci - shift) mod cin < run else 0.
 
-    One active input channel therefore contributes a length-`run` cyclic run of
-    output columns, and the conv output is a sliding-window count of the active
-    channels -- see conv_closed_form(). The per-column 2^-(d % 3) breaks the
-    period-cin repetition that (d - ci) mod cin would otherwise give along d, so
-    channels d and d + cin do not carry identical values; without it K^T rows
-    0, cin, 2*cin would be indistinguishable. Every factor is a power of two, so
-    the sums stay exact in fp64.
+    One active input channel contributes a length-`run` cyclic run of output
+    columns, so the conv output is a sliding-window count of the active channels
+    -- see conv_closed_form(). The per-column 2^-(d % 3) breaks the period-cin
+    repetition along d that would otherwise make K^T rows 0, cin, 2*cin
+    indistinguishable. Every factor is a power of two, so the sums stay exact.
     """
     ci = np.arange(cin)[:, None]
     d = np.arange(cout)[None, :]
@@ -229,10 +192,10 @@ def mock_weights(cin, cout, run, scale, shift):
 
 
 def conv_closed_form(x, cin, cout, run, scale, shift):
-    """The same conv written as what it is: a windowed count of active channels.
+    """The same conv as a windowed count of active channels.
 
-    Held against the accumulated golden below. It is an independent statement of
-    the arithmetic -- a row-addressing bug in the golden cannot satisfy both.
+    Held against the accumulated golden below: an independent statement of the
+    arithmetic, which a row-addressing bug in the golden cannot also satisfy.
     """
     sites = x.shape[0]
     out = np.zeros((sites, cout), dtype=np.float64)
@@ -247,10 +210,9 @@ def conv_closed_form(x, cin, cout, run, scale, shift):
 def conv_in_kernel_order(w, ptr, idx, sites, cout, row_bytes):
     """out[s] = sum of the W rows the active channels select, in kernel order.
 
-    One whole row at a time, ascending index -- what sm_conv1x1_fp64 does, and
-    the order matters the moment this runs in anything narrower than fp64.
-    Tiling cout changes no element's summation order, so the golden needs no
-    notion of tiles.
+    One whole row at a time, ascending index, as sm_conv1x1_fp64 does -- the
+    order matters the moment this runs narrower than fp64. Tiling cout changes
+    no element's summation order, so the golden needs no notion of tiles.
     """
     out = np.zeros((sites, cout), dtype=np.float64)
     for s in range(sites):
@@ -265,12 +227,11 @@ def conv_in_kernel_order(w, ptr, idx, sites, cout, row_bytes):
 def assert_conv_bn_exact(w, ptr, idx, kappa, lam, out, row_bytes):
     """Recompute the front-end in exact rationals; raise if fp64 rounded anywhere.
 
-    This is the claim the whole atol = 0 chain rests on, so it is checked rather
-    than argued: if no conv sum and no BN multiply-add rounds, then the fp64
-    golden here *is* the exact value, and the two roundings bn.h performs are
-    both no-ops. It also settles the fmadd question one stage later -- with an
-    exact stimulus and powers of two for K1/K2, lif.h's fused multiply-add and
-    lif_step()'s separate multiply and add cannot disagree.
+    The whole atol = 0 chain rests on this, so it is checked rather than argued:
+    if no conv sum and no BN multiply-add rounds, the fp64 golden *is* the exact
+    value and bn.h's two roundings are both no-ops. It also settles the fmadd
+    question one stage on -- with an exact stimulus and K1/K2 powers of two,
+    lif.h's fused multiply-add cannot disagree with lif_step()'s separate ops.
     """
     for s in range(out.shape[0]):
         for d in range(out.shape[1]):
@@ -302,8 +263,7 @@ def bn_apply(x, kappa, lam):
     """y = kappa*x + lambda, rounded where bn.h rounds: multiply, then add.
 
     bn.h is deliberately not a vfmac -- two roundings, not one -- so the golden
-    is two operations too. If that kernel ever becomes an fmadd, this changes
-    with it (bn.h says so at greater length).
+    is two operations too. If that kernel becomes an fmadd, this changes with it.
     """
     t = np.float64(x * kappa)
     return np.float64(t + lam)
@@ -313,9 +273,9 @@ def interleave_kl(kappa, lam, unroll):
     """kappa/lambda into bn.h's single stream, in the body's pop order.
 
     Per group of `unroll` words: the unroll kappa words, then the unroll lambda
-    words. Reordering this desynchronises the stream from the arithmetic and
-    produces plausible wrong numbers rather than an error -- it is what the
-    bn-desync mutation on sla/bn injects.
+    words. Reordering desynchronises the stream from the arithmetic and produces
+    plausible wrong numbers rather than an error -- what sla/bn's bn-desync
+    mutation injects.
     """
     groups = kappa.size // unroll
     kl = np.concatenate([kappa.reshape(groups, unroll, 1),
@@ -368,10 +328,10 @@ def spmm_in_kernel_order(a_vals, a_idcs, a_ptrs, b, cols):
 def check_front_end_cases(x, c_k, c_v, x_k, x_v, lam_k, lam_v):
     """Re-derive the conv/BN cases from their goldens; raise if any has lapsed.
 
-    The battery is planted three stages upstream now -- in the weights and in
-    the folded lambda, since nothing may write the conv's or the BN's output but
-    the kernels themselves. Each case is restated here as a property of the
-    golden, so a change that quietly stops exercising it fails the build.
+    The battery is planted three stages upstream, in the weights and the folded
+    lambda, since nothing but the kernels may write the conv's or the BN's
+    output. Restating each case as a property of the golden means a change that
+    quietly stops exercising it fails the build.
     """
     if np.any(x[0] != 0.0):
         raise AssertionError("edge case lost: site 0 must have no active channel")
@@ -402,10 +362,9 @@ def check_front_end_cases(x, c_k, c_v, x_k, x_v, lam_k, lam_v):
 def check_edge_cases(k, v, a_ptrs, res, seq, hd):
     """Re-derive the planted cases from the goldens; raise if any has lapsed.
 
-    The battery is planted in the *weights and the BN* now, not in K and V
-    directly -- those are the LIF's output and nothing else may write them. A
-    channel is silenced or saturated across every token and timestep, which
-    lands as an empty or full row of K^T.
+    Planted in the weights and the BN, not in K and V directly -- those are the
+    LIF's output. A channel silenced or saturated across every token and
+    timestep lands as an empty or full row of K^T.
     """
     if a_ptrs[1] - a_ptrs[0] != 0:
         raise AssertionError("edge case lost: channel 0 fired, K^T row 0 not empty")
@@ -474,8 +433,8 @@ class SnnMergeDataGen(DataGen):
                 f"num_workers*unroll = {workers}*{unroll} = {tile}; "
                 f"pick n_tokens*head_dim as a multiple of {tile}")
         # -- the conv/BN front-end's own shape constraints --------------------
-        # cout is head_dim and sites is seq: the conv writes the LIF's stimulus
-        # buffer directly, so its output shape is not free.
+        # The conv writes the LIF's stimulus buffer directly, so cout is
+        # head_dim and sites is seq -- its output shape is not free.
         cwords = hd // SIMD_COLS
         if cwords % ACC_WORDS:
             raise ValueError(
@@ -516,8 +475,8 @@ class SnnMergeDataGen(DataGen):
             k1, k2 = 1.0 - 1.0 / tau, 1.0 / tau
         else:
             k1, k2 = 1.0 - 1.0 / tau, 1.0
-        # lif.h fuses X*K2 into the membrane with fmadd.d, lif_step() above does
-        # not. They agree only while X*K2 and V*K1 are exact -- see the header.
+        # lif.h fuses X*K2 with fmadd.d, lif_step() above does not; they agree
+        # only while X*K2 and V*K1 are exact -- see the header.
         for name, c in (('LIF_K1', k1), ('LIF_K2', k2)):
             if c != 0.0 and abs(np.log2(abs(c)) - round(np.log2(abs(c)))) > 1e-12:
                 raise ValueError(
@@ -527,21 +486,21 @@ class SnnMergeDataGen(DataGen):
                     f"of two")
 
         # -- A: the two 1x1 convs, off one shared input ----------------------
-        # x_for_qkv is the input to all of q/k/v in MS_SSA_Conv, so it is loaded
-        # once and both weight streams run against the same index structure.
+        # x_for_qkv feeds all of q/k/v in MS_SSA_Conv, so it is loaded once and
+        # both weight streams run against the same index structure.
         row_bytes = hd * 8
         x = conv_input(cin, seq, period, active)
         x_ptr, x_idx = csr_rows(x, row_bytes)
         w_k = mock_weights(cin, hd, w_run, w_scale, 0)
         w_v = mock_weights(cin, hd, w_run, w_scale, cin // 2)
-        # Channel 0 of the K branch gets no weight at all: with lambda below it
-        # is the "never fires" case, i.e. an empty row of K^T.
+        # Channel 0 of the K branch gets no weight: with lambda below, it is
+        # the "never fires" case, i.e. an empty row of K^T.
         w_k[:, 0] = 0.0
 
         c_k = conv_in_kernel_order(w_k, x_ptr, x_idx, seq, hd, row_bytes)
         c_v = conv_in_kernel_order(w_v, x_ptr, x_idx, seq, hd, row_bytes)
-        # The closed form is an independent statement of the same arithmetic:
-        # a row-addressing bug cannot satisfy both.
+        # An independent statement of the same arithmetic: a row-addressing bug
+        # cannot satisfy both.
         cf_v = conv_closed_form(x, cin, hd, w_run, w_scale, cin // 2)
         if not np.array_equal(c_v, cf_v):
             raise AssertionError(
@@ -549,9 +508,9 @@ class SnnMergeDataGen(DataGen):
                 "count of active input channels)")
 
         # -- B: BatchNorm, folded to kappa/lambda ----------------------------
-        # var = 1 - eps and mean = 0 make the real fold land on kappa = gamma
-        # and lambda = beta, both dyadic, so nothing here rounds. gamma
-        # alternates 1 and 2 so a kappa of 1 cannot hide a dropped multiply.
+        # var = 1 - eps and mean = 0 land the real fold on kappa = gamma and
+        # lambda = beta, both dyadic, so nothing rounds. gamma alternates 1 and
+        # 2 so a kappa of 1 cannot hide a dropped multiply.
         gamma = np.where(np.arange(hd) % 2, np.float64(2.0), np.float64(1.0))
         mean  = np.zeros(hd, dtype=np.float64)
         var   = np.full(hd, 1.0 - eps, dtype=np.float64)
@@ -559,7 +518,7 @@ class SnnMergeDataGen(DataGen):
         beta_k = np.full(hd, bn_beta, dtype=np.float64)
         beta_v = np.full(hd, bn_beta, dtype=np.float64)
         # The K branch's two planted channels: 0 never fires (no weights, and a
-        # beta that keeps the membrane below threshold for good), 1 always does.
+        # beta that holds the membrane below threshold), 1 always does.
         beta_k[0] = -1.0
         beta_k[1] = 2.0
 
@@ -573,9 +532,9 @@ class SnnMergeDataGen(DataGen):
                     "and the fold stops being exact; keep var = 1 - eps, "
                     "mean = 0 and gamma a power of two")
         # Site 0 has no active channel, so the V branch sees exactly lambda_v
-        # there. At t = 0 the membrane starts at zero and fires iff K2*y >= vth,
-        # so this is what keeps V's first row silent -- the edge case the
-        # product's empty-row check downstream depends on.
+        # there; at t = 0 the membrane starts at zero and fires iff K2*y >= vth.
+        # This is what keeps V's first row silent, the edge case the product's
+        # empty-row check depends on.
         if np.any(k2 * lam_v >= vth):
             raise AssertionError(
                 f"edge case at risk: lambda_v must stay below vth/K2 = "
@@ -594,8 +553,8 @@ class SnnMergeDataGen(DataGen):
         s_v = lif_simulate(x_v, k1, k2, vth)
 
         # -- the free join ----------------------------------------------------
-        # [T][N*d] and [T*N][d] are the same bytes; assert it rather than trust
-        # it, because the whole design rests on this reshape costing nothing.
+        # [T][N*d] and [T*N][d] are the same bytes. Asserted, not trusted: the
+        # whole design rests on this reshape costing nothing.
         k = s_k.reshape(seq, hd)
         v = s_v.reshape(seq, hd)
         for t in range(T):
@@ -621,8 +580,8 @@ class SnnMergeDataGen(DataGen):
         check_edge_cases(k, v, a_ptrs, g_res, seq, hd)
 
         # -- lane packing for V and the result -------------------------------
-        # The packed product is fadd-only, so assert the premise: every nonzero
-        # of K^T is exactly 1.0, which it is because K is a LIF's output.
+        # The packed product is fadd-only, so assert its premise: every nonzero
+        # of K^T is exactly 1.0, K being a LIF's output.
         if not np.all(a_vals == 1.0):
             raise AssertionError('the packed product is fadd-only; a_vals must all be 1.0')
         if hd % lanes:
@@ -638,10 +597,9 @@ class SnnMergeDataGen(DataGen):
 
         # -- the scaled index view, for the inner-product form ---------------
         # a_idcs_b[k] = a_idcs[k] * row_words. The indirect SSR addresses B as
-        # b + (idx << b_shift) in 64-bit words, and hd = 96 makes row_words
-        # 96 / 48 / 24 -- never a power of two -- so the row stride rides in
-        # the index and b_shift stays 0, which is the configuration sla/snn
-        # already verifies. Reasoning in snn_merge.h.
+        # b + (idx << b_shift) in 64-bit words and row_words is 96 / 48 / 24 --
+        # never a power of two -- so the stride rides in the index and b_shift
+        # stays 0 (decisions.md).
         row_words = hd // lanes
         idx_max = int(a_idcs.max()) * row_words if nnz else 0
         if idx_max > 0xFFFF:
@@ -652,8 +610,8 @@ class SnnMergeDataGen(DataGen):
 
         rate_k = np.count_nonzero(s_k) / s_k.size
         rate_v = np.count_nonzero(s_v) / s_v.size
-        # A K that never fires or always fires makes every stage below it
-        # meaningless while still passing at atol = 0. bn_beta is the knob.
+        # A K that never or always fires makes every stage below it meaningless
+        # while still passing at atol = 0. bn_beta is the knob.
         if not 0.05 <= rate_k <= 0.95 or not 0.05 <= rate_v <= 0.95:
             raise ValueError(
                 f"spike rate k {rate_k:.4f} v {rate_v:.4f} is degenerate: the "
@@ -738,9 +696,6 @@ class SnnMergeDataGen(DataGen):
         hh += f"#define NUM_WORKERS {workers}\n\n"
 
         # -- the conv/BN front-end ------------------------------------------
-        # SITES, CHANNELS, CWORDS, CWORDS_PER_CORE and BLOCKS_PER_CORE are the
-        # names bn.h reads: it is included unmodified over the include path and
-        # takes its geometry from *this* app's data.h, the same way lif.h does.
         hh += "// Conv/BN front-end. SITES/CWORDS/... are the names bn.h reads;\n"
         hh += "// it is included unmodified and takes its geometry from here.\n"
         hh += f"#define CIN         {cin}\n"

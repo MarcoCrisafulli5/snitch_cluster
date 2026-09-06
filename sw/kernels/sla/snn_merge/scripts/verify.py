@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Out-of-simulation check of the conv -> BN -> LIF -> K^T CSR -> K^T V pipeline,
-# and the only place its per-stage cycles are reported. main.c already verifies in-binary and
-# returns the error count, so the checks here are belt-and-braces.
+# and the only place its per-stage cycles are reported. main.c verifies
+# in-binary and returns the error count, so these checks are belt-and-braces.
 #
 #   uv run --project /repo sw/kernels/sla/snn_merge/scripts/verify.py \
 #       snitch_cluster.vlt sw/kernels/sla/snn_merge/build/snn_merge.elf
@@ -21,7 +21,7 @@ from snitch.util.sim.verif_utils import Verifier
 
 class SnnMergeVerifier(Verifier):
 
-    # Every symbol checked below has to be listed here: get_output_from_symbol()
+    # Every symbol checked below must be listed here: get_output_from_symbol()
     # reads only what was captured, so a missing uid silently checks nothing
     # (sla/lif measured nothing for weeks that way).
     OUTPUT_UIDS = ['res_conv_k', 'res_conv_v', 'res_bn_k', 'res_bn_v',
@@ -47,7 +47,7 @@ class SnnMergeVerifier(Verifier):
     def u32(self, uid):
         return int(self.get_output_from_symbol(uid, 'uint32_t')[0])
 
-    # res_out holds packed lanes, so compare the raw bytes rather than asking
+    # res_out holds packed lanes, so compare raw bytes rather than asking
     # from_buffer() for a dtype it may not know.
     def get_actual_results(self):
         return np.frombuffer(self.raw_outputs['res_out'], np.uint8)
@@ -58,10 +58,8 @@ class SnnMergeVerifier(Verifier):
         return want[:len(self.get_actual_results())]
 
     def check_results(self, *args):
-        # The whole front-end is dyadic and small -- datagen.py proves it in
-        # exact rationals -- so the conv sums, the BN's multiply-add and the
-        # LIF's recurrence are all exact, spikes are exactly 0.0 or 1.0, and the
-        # product sums them. Equality throughout.
+        # The whole front-end is dyadic -- datagen.py proves it in exact
+        # rationals -- so every stage is exact and this is equality throughout.
         retcode = super().check_results(*args, atol=0)
 
         def cmp(name, got, want):
@@ -95,9 +93,9 @@ class SnnMergeVerifier(Verifier):
             print(f"FAIL: res_nnz = {nnz}, expected {len(g_vals)}")
             retcode = 1
 
-        # The in-binary check clamps its return to 255, so the exit code says only
-        # that something failed. These say which stage, and they are the first
-        # thing to read when the simulator exits nonzero.
+        # The in-binary check clamps its return to 255, so the exit code says
+        # only that something failed. These say which stage -- read them first
+        # when the simulator exits nonzero.
         counts = [(n, self.u32(n)) for n in
                   ('err_conv', 'err_bn', 'err_lif', 'err_csr', 'err_idcs',
                    'err_idcs_b', 'err_ptrs', 'err_vpacked', 'err_res')]

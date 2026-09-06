@@ -3,44 +3,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The spike-driven half-attention, end to end on one cluster and one TCDM
-// residency: the two 1x1 convs and their BatchNorms, the two LIF stages they
-// drive, and the sparse product that consumes those.
+// residency: two 1x1 convs and their BatchNorms, the two LIF stages they drive,
+// and the sparse product that consumes those.
 //
-//   A   pre_k = W_k(x), pre_v = W_v(x)  [site, cout] sums      sm_conv1x1
-//   B   pre_* = kappa*pre_* + lambda    in place, per channel  bn.h
-//   0a  k = LIF(pre_k)                  spikes [T, NEURONS]    lif.h
-//   0b  v = LIF(pre_v)                  spikes [T, NEURONS]    lif.h
-//   1   K^T -> CSR                    transpose in the strides  sm_to_csr
-//   2   res = K^T @ V                 CSR rows split 8 ways     sm_spmm
+//   A   pre_k = W_k(x), pre_v = W_v(x)  [site, cout] sums       sm_conv1x1
+//   B   pre_* = kappa*pre_* + lambda    in place, per channel   bn.h
+//   0a  k = LIF(pre_k)                  spikes [T, NEURONS]     lif.h
+//   0b  v = LIF(pre_v)                  spikes [T, NEURONS]     lif.h
+//   1   K^T -> CSR                      transpose in the strides  sm_to_csr
+//   2   res = K^T @ V                   CSR rows split 8 ways     sm_spmm
 //
-// One load and no other data movement. The weights, the folded kappa/lambda
-// tables and **one** copy of the conv input are DMA'd in once -- q/k/v share an
-// input in MS_SSA_Conv, so the spike structure is decoded on the host once and
-// both weight streams run against the same (ptr, idx) pair. Every stage after
-// that reads and writes TCDM, and the result is DMA'd out once.
+// One DMA in -- W x2, the folded kappa/lambda x2 and *one* copy of the conv
+// input, which both branches read (q/k/v share an input in MS_SSA_Conv) -- and
+// one DMA out. Every join between stages is a reinterpretation of the same
+// buffer, not a copy: A/B/0 share one buffer per branch, and the LIF's
+// [T][NEURONS] output *is* K's [seq][hd]. Both identities and the retired dense
+// transpose are in notes/kernels.md; datagen.py asserts the second elementwise.
 //
-// **Every join in that chain is free.** The conv's natural output is
-// [site][cout] with cout innermost; that is [site][channel] for the BN, which
-// runs in place inside the same buffer, and [T][NEURONS] for the LIF, which
-// reads it as its stimulus. No reshape, no repack, no copy -- one buffer per
-// branch carries stages A, B and 0.
-//
-// **The join between stage 0 and stage 1 costs nothing.** The LIF writes
-// [T][NEURONS] with NEURONS = N*d; the product reads K as [seq][hd] with
-// seq = T*N and hd = d. Row-major those are the same bytes --
-// S[t][token*d + c] == K[t*N + token][c] -- so K is the LIF's output buffer
-// reinterpreted, not a copy of it. datagen.py asserts the identity elementwise
-// rather than trusting it, since the whole shape of this file depends on it.
-//
-// The dense transpose sla/snn_merge used to materialise is gone for the same
-// reason: sm_to_csr reads K^T straight off K with row_stride = 1,
-// col_stride = hd, so stage 1 is one pass over K and stage B no longer exists.
-//
-// Every stage is checked against its own golden at atol = 0. Nothing here
-// rounds: the weights, the folded kappa/lambda and every intermediate they
-// produce are dyadic and small -- datagen.py proves it by recomputing the whole
-// front-end in exact rationals -- so the LIF's arithmetic is exact, spikes are
-// exactly 0.0 or 1.0, and the product is a sum of them.
+// Every stage is checked against its own golden at atol = 0: the whole
+// front-end is dyadic, which datagen.py proves in exact rationals, so the LIF's
+// arithmetic is exact and the product is a sum of exact 0.0/1.0 spikes.
 
 #include "snrt.h"
 #include "stddef.h"
@@ -54,11 +36,10 @@
 // ---------------------------------------------------------------------------
 //  The one selection block (CLAUDE.md: one KTYPE binding, driven by data.h)
 // ---------------------------------------------------------------------------
-// `plain_c` in params.json picks the whole build: the streamed kernels, or
-// their plain-C references *instead of* them. Not both -- at hd = 96 a second
-// [hd, hd] fp64 result is 73.7 kB and the heap is 112 KiB. The goldens in
-// data.h are the reference either way; running the two builds gives the
-// speedup, and switching always rebuilds because data.h depends on params.json.
+// `plain_c` in params.json picks the streamed kernels or their plain-C
+// references *instead of* them, never both: a second [hd, hd] fp64 result is
+// 73.7 kB against a 112 KiB heap. Same goldens either way, so the two builds
+// give the speedup.
 #if   SM_KERNEL == SM_KERNEL_STREAMED
     #define KTYPE_CONV sm_conv1x1_fp64
     #define KTYPE_BN   bn_apply_fp64
@@ -92,11 +73,10 @@
     #error "SM_KERNEL is not one of the values data.h defines -- check `plain_c` in data/params.json"
 #endif
 
-// ...and which of the two product forms runs. They compute the same thing by
-// opposite loop orders -- row-accumulate freps over a row of V and re-arms
-// three streams per nonzero; inner-product freps over the CSR row's nonzeros
-// and gathers V through one indirect SSR. Both are checked against the same
-// goldens, so the pair is a measurement (PLAN.md S-F3), not a choice of one.
+// ...and which product form runs: row-accumulate freps over a row of V and
+// re-arms three streams per nonzero, inner-product freps over the CSR row's
+// nonzeros and gathers V through one indirect SSR. Same goldens, so the pair is
+// a measurement (PLAN.md S-F3), not a choice.
 #if   SM_SPMM_FORM == SM_SPMM_ROW_ACCUM
     #define KTYPE_SPMM KTYPE_SPMM_RA
     #define FORM_NAME  "row accumulate"
@@ -108,6 +88,13 @@
 #endif
 
 typedef LANE_T lane_t;
+
+// lif.h's kernels all take (x, s, words, k), where k is this core's copy of the
+// five pre-packed SIMD constant words. Only the `packed` variants read it; the
+// fp64 and plain-C kernels bound above splat their constants in-body, and
+// SIMD_COLS = 1 here rules the packed ones out (datagen.py), so nothing is
+// packed and nothing needs shipping.
+#define LIF_K ((const double *)0)
 
 #define DMA_CORE  NUM_WORKERS
 #define MAX_NNZ   (CSR_ROWS * CSR_COLS)
@@ -122,12 +109,11 @@ static_assert(COUT_WORDS * SIMD_COLS == COUT, "COUT_WORDS must tile COUT");
 static_assert(NTILES * ACC_WORDS == COUT_WORDS,
               "cout tiles must cover the row exactly -- see datagen.py");
 static_assert(SITES % NUM_WORKERS == 0, "the conv's site split must be exact");
-// The index list carries W's row stride in bytes so the kernel needs no shift.
-// If these disagree the conv reads the wrong rows and nothing else notices.
+// The index list carries W's row stride in bytes, so the kernel needs no shift.
 static_assert(ROW_BYTES == COUT_WORDS * 8,
               "x_idx holds ci*ROW_BYTES; ROW_BYTES must be the W row size");
 static_assert(W_WORDS == CIN * COUT_WORDS, "W is [cin, cout], cin-major");
-// bn.h's geometry, from this app's data.h. Its own main.c asserts the same set.
+// bn.h's geometry, taken from this app's data.h.
 static_assert(CWORDS * SIMD_COLS == CHANNELS, "CWORDS must tile CHANNELS");
 static_assert(CWORDS_PER_CORE * NUM_WORKERS == CWORDS,
               "the BN's channel split must be exact");
@@ -144,16 +130,14 @@ static_assert(WORDS % (NUM_WORKERS * UNROLL) == 0,
               "neuron words must tile num_workers*unroll -- see datagen.py");
 static_assert(CSR_ROWS == HEAD_DIM && CSR_COLS == SEQ_LEN, "K^T is [hd, seq]");
 static_assert(RES_LEN == HEAD_DIM * HEAD_DIM, "res is [hd, hd]");
-// The inner-product form carries V's row stride inside the index instead of in
-// the SSR's shift, so the scaled index must still fit the uint16 a_idcs is.
-// datagen.py refuses the shape that would overflow; this is the same check at
-// compile time, so the two cannot drift.
+// The inner-product form rides V's row stride in the index rather than in the
+// SSR shift (decisions.md), so the scaled index must still fit uint16.
+// datagen.py checks the same bound, so the two cannot drift.
 static_assert((CSR_COLS - 1) * ROW_WORDS <= 0xFFFF,
               "a_idcs_b[k] = a_idcs[k]*ROW_WORDS must fit uint16 -- see snn_merge.h");
 
-// Outputs, in L3 so verify.py can read them back after simulation.
-// res_conv_* has to be copied out *before* the BN runs, since the BN overwrites
-// the conv's output in place; everything else is read back at the end.
+// Outputs, in L3 so verify.py can read them back. res_conv_* is copied out
+// before the BN runs, which overwrites the conv's output in place.
 double   __attribute__((section(".data"))) res_conv_k[STIM_LEN];
 double   __attribute__((section(".data"))) res_conv_v[STIM_LEN];
 double   __attribute__((section(".data"))) res_bn_k[STIM_LEN];
@@ -178,9 +162,8 @@ uint32_t __attribute__((section(".data"))) cycle_pack, cycle_pack_max;
 uint32_t __attribute__((section(".data"))) cycle_spmm, cycle_spmm_max;
 uint32_t __attribute__((section(".data"))) busy_lif, busy_spmm;
 
-// Per-check mismatch counts. main() can only return 8 bits, so a bare total
-// says "something is wrong" and nothing more -- these say which stage. Written
-// by core 0 during verification and read back by verify.py.
+// Per-check mismatch counts: main() returns 8 bits, so the exit code says only
+// that something failed -- these say which stage. Written by core 0.
 uint32_t __attribute__((section(".data")))
     err_conv, err_bn, err_lif, err_csr, err_idcs, err_idcs_b, err_ptrs,
     err_vpacked, err_res;
@@ -190,33 +173,32 @@ typedef struct {
     // streams. x_idx holds byte offsets into w, not channel indices.
     uint32_t x_idx[CONV_NNZ];
     uint32_t x_ptr[SITES + 1];
-    // The weights dominate the heap -- 1536 B per cin at cout = 96, for the two
-    // of them -- which is why cin is 32 here and not the deployment 768. A
-    // streamed, cout-tiled W is PLAN.md C2.3.
+    // The weights dominate the heap -- 1536 B per cin for the two of them at
+    // cout = 96 -- which is why cin is 32 here, not the deployment 768. The
+    // streamed cout-tiled W is PLAN.md C2.3.
     double   w_k[W_WORDS];
     double   w_v[W_WORDS];
     // kappa and lambda, folded on the host and interleaved in bn.h's pop order.
     double   kl_k[KL_WORDS];
     double   kl_v[KL_WORDS];
     // One buffer per branch for stages A, B and 0: the conv writes it, the BN
-    // rewrites it in place, the LIF reads it as its stimulus. In place is safe
-    // because bn.h's read stream leads its write stream over the same address
-    // sequence, so no word is overwritten before it is read.
+    // rewrites it in place (safe -- bn.h's read stream leads its write stream
+    // over the same addresses), the LIF reads it as its stimulus.
     double   pre_k[STIM_LEN];
     double   pre_v[STIM_LEN];
-    // The LIF's spike output. Read as [T][NEURONS] by stage 0 and as
-    // [seq][hd] by stages 1 and 2 -- the same bytes, no copy between them.
+    // The LIF's spike output: [T][NEURONS] to stage 0, [seq][hd] to stages 1
+    // and 2 -- the same bytes, no copy between them.
     double   k[STIM_LEN];
     double   v[STIM_LEN];
     double   a_vals[MAX_NNZ];
     uint16_t a_idcs[MAX_NNZ];
     // The same indices scaled by ROW_WORDS, i.e. V-row offsets in 64-bit words.
-    // Only the inner-product form reads it; it is built either way so the two
-    // builds run the same pipeline and their cycle counts compare directly.
+    // Only the inner-product form reads it, but it is built either way so both
+    // forms are timed against the same pipeline.
     uint16_t a_idcs_b[MAX_NNZ];
     uint32_t a_ptrs[CSR_ROWS + 1];
-    // V again, lane-packed, and the packed result. At OUT_LANES = 4 the result
-    // is a quarter of its fp64 size -- 18.4 kB instead of 73.7 at hd = 96.
+    // V again, lane-packed, and the packed result: at OUT_LANES = 4 that is
+    // 18.4 kB instead of 73.7 at hd = 96.
     double   v_packed[V_WORDS];
     double   res[RES_WORDS];
     uint32_t cycles[NUM_WORKERS], cycles_pack[NUM_WORKERS], cycles_spmm[NUM_WORKERS];
@@ -234,9 +216,9 @@ int main() {
     uint32_t       t;
 
     // -- the only load ------------------------------------------------------
-    // x_for_qkv arrives once and both convs read it: q/k/v share an input, so
-    // the spike structure is decoded once (on the host here) and the weight
-    // streams run against it (PLAN.md C3).
+    // x_for_qkv arrives once and both convs read it, so the spike structure is
+    // decoded once (on the host, here) and both weight streams run against the
+    // same (ptr, idx) pair -- PLAN.md C3.
     if (coreid == DMA_CORE) {
         snrt_dma_start_1d(__tcdm.x_idx, x_idx, sizeof(x_idx), 0);
         snrt_dma_start_1d(__tcdm.x_ptr, x_ptr, sizeof(x_ptr), 0);
@@ -249,11 +231,10 @@ int main() {
     snrt_cluster_hw_barrier();
 
     // -- A: the two 1x1 convs ----------------------------------------------
-    // Split over sites: each site reads a disjoint slice of the index list and
-    // writes a disjoint row of the output, so there is no communication and no
-    // barrier inside the kernel. W is shared read-only, and the cores index it
-    // by different channel lists, so the reads do not line up on one bank the
-    // way a shared coefficient table would (notes/snitch-platform.md).
+    // Split over sites: disjoint slices of the index list, disjoint output
+    // rows, so no communication and no barrier inside the kernel. W is shared
+    // read-only but indexed by different channel lists per core, so its reads
+    // do not serialise on one bank (notes/snitch-platform.md).
     if (coreid < NUM_WORKERS) {
         uint32_t const spc = SITES / NUM_WORKERS;
         t = __rt_get_timer();
@@ -266,8 +247,8 @@ int main() {
     }
     snrt_cluster_hw_barrier();
 
-    // The BN overwrites the conv's output, so the copy that lets it be checked
-    // has to happen here rather than with the rest of the results.
+    // The BN overwrites the conv's output, so its check copy goes out here
+    // rather than with the rest of the results.
     if (coreid == DMA_CORE) {
         snrt_dma_start_1d(res_conv_k, __tcdm.pre_k, sizeof(res_conv_k), 0);
         snrt_dma_start_1d(res_conv_v, __tcdm.pre_v, sizeof(res_conv_v), 0);
@@ -276,10 +257,10 @@ int main() {
     snrt_cluster_hw_barrier();
 
     // -- B: BatchNorm, in place --------------------------------------------
-    // Split over *channels*, not sites: a site split would have all eight cores
-    // sweeping the same kappa/lambda table in lockstep and serialising on one
-    // TCDM bank. A channel split gives each core a disjoint slice of the table,
-    // and x/y become 2D streams the address generator walks for free (bn.h).
+    // Split over *channels*, not sites: a site split has all eight cores
+    // sweeping one kappa/lambda table in lockstep, serialising on a single TCDM
+    // bank. Per-channel each core owns a disjoint slice and x/y become 2D
+    // streams the address generator walks for free (bn.h).
     if (coreid < NUM_WORKERS) {
         uint32_t const off = coreid * CWORDS_PER_CORE;
         t = __rt_get_timer();
@@ -306,15 +287,14 @@ int main() {
     snrt_cluster_hw_barrier();
 
     // -- 0a / 0b: both LIF stages ------------------------------------------
-    // Split over neuron words: the membrane recurses along time and every
-    // neuron is independent, so each core owns a contiguous word slice in every
-    // timestep and no core talks to another. K and V are independent stimuli,
-    // so the two calls are just twice the work, same split.
+    // Split over neuron words: the membrane recurses along time but neurons are
+    // independent, so each core owns a contiguous word slice in every timestep.
+    // K and V are independent stimuli -- twice the work, same split.
     if (coreid < NUM_WORKERS) {
         uint32_t const wpc = WORDS / NUM_WORKERS;
         t = __rt_get_timer();
-        KTYPE_LIF(__tcdm.pre_k + coreid * wpc, __tcdm.k + coreid * wpc, wpc);
-        KTYPE_LIF(__tcdm.pre_v + coreid * wpc, __tcdm.v + coreid * wpc, wpc);
+        KTYPE_LIF(__tcdm.pre_k + coreid * wpc, __tcdm.k + coreid * wpc, wpc, LIF_K);
+        KTYPE_LIF(__tcdm.pre_v + coreid * wpc, __tcdm.v + coreid * wpc, wpc, LIF_K);
         __rt_fpu_fence_full();
         __tcdm.cycles[coreid] = __rt_get_timer() - t;
     }
@@ -339,9 +319,8 @@ int main() {
         cycle_csr = __rt_get_timer() - t;
 
         // -- 1a: the scaled index view --------------------------------------
-        // O(nnz) integer work, single core like the compaction above, and
-        // amortised over every column word of the product. Built in both
-        // builds so the two forms are timed against the same pipeline.
+        // O(nnz) integer work, single core like the compaction, amortised over
+        // every column word of the product. Built in both builds.
         t = __rt_get_timer();
         sm_scale_idcs(__tcdm.a_idcs, __tcdm.a_idcs_b, res_nnz, ROW_WORDS);
         cycle_scale = __rt_get_timer() - t;
@@ -349,10 +328,9 @@ int main() {
     snrt_cluster_hw_barrier();
 
     // -- 1b: lane-pack V ----------------------------------------------------
-    // The product accumulates whole rows of V, so V and the result can be
-    // packed even though K cannot (transposing K crosses the lane axis --
-    // snn_merge.h says why). Split by output words; each core owns a
-    // contiguous run, so the source offset is its first word times OUT_LANES.
+    // The product accumulates whole rows of V, so V and the result pack even
+    // though K cannot (transposing K crosses the lane axis -- snn_merge.h).
+    // Split by output words, so the source offset is first word * OUT_LANES.
     if (coreid < NUM_WORKERS) {
         uint32_t const wpc = V_WORDS / NUM_WORKERS;
         t = __rt_get_timer();
@@ -415,10 +393,8 @@ int main() {
     // -- verify -------------------------------------------------------------
     uint32_t errs = 0;
 
-    // A: the conv, read back from the L3 copy taken before the BN overwrote it.
-    // B: the BN, still in TCDM. Both are exact -- every value in the front-end
-    // is dyadic and small, which datagen.py proves in exact rationals -- so
-    // these are equalities like every other check here.
+    // A: the conv, from the L3 copy taken before the BN overwrote it.
+    // B: the BN, still in TCDM. Both exact, so both are equalities.
     for (uint32_t i = 0; i < STIM_LEN; ++i) {
         if (res_conv_k[i] != golden_conv_k[i]) ++err_conv;
         if (res_conv_v[i] != golden_conv_v[i]) ++err_conv;
@@ -426,8 +402,8 @@ int main() {
         if (__tcdm.pre_v[i] != golden_bn_v[i]) ++err_bn;
     }
 
-    // 0a / 0b: the spike trains. A wrong LIF poisons everything downstream, so
-    // check it here rather than inferring it from the product.
+    // 0a / 0b: the spike trains. A wrong LIF poisons every stage below it, so
+    // check it directly rather than inferring it from the product.
     for (uint32_t i = 0; i < STIM_LEN; ++i) {
         if (__tcdm.k[i] != golden_k[i]) ++err_lif;
         if (__tcdm.v[i] != golden_v[i]) ++err_lif;
@@ -443,9 +419,9 @@ int main() {
     for (uint32_t r = 0; r <= CSR_ROWS; ++r)
         if (__tcdm.a_ptrs[r] != golden_a_ptrs[r]) ++err_ptrs;
 
-    // 1b / 2: the packed V and the product, compared lane by lane. The values
-    // are small integers (row sums of 0/1), exact in every lane width, so this
-    // stays atol = 0 even in fp16.
+    // 1b / 2: packed V and the product, lane by lane. The values are small
+    // integers (row sums of 0/1), exact in every lane width, so atol = 0 holds
+    // even in fp16.
     {
         const OUT_LANE_T * const vp = (const OUT_LANE_T *)__tcdm.v_packed;
         const OUT_LANE_T * const rp = (const OUT_LANE_T *)__tcdm.res;
@@ -458,9 +434,8 @@ int main() {
     errs = err_conv + err_bn + err_lif + err_csr + err_idcs + err_idcs_b
          + err_ptrs + err_vpacked + err_res;
 
-    // main()'s return value is the process exit code, 8 bits wide, so a raw
-    // count can alias to 0 and read as a pass -- RES_LEN alone is 9216 here.
-    // Clamp so "nonzero means failure" actually holds; verify.py reports the
-    // true mismatch count from simulation memory.
+    // The exit code is 8 bits, so a raw count can alias to 0 and read as a
+    // pass -- RES_LEN alone is 9216. Clamp so "nonzero means failure" holds;
+    // verify.py reports the true counts from the err_* symbols.
     return errs > 255u ? 255u : errs;
 }
