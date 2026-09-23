@@ -106,6 +106,20 @@ static inline uint32_t sla_contiguous_c(
     return rd.words;
 }
 
+// The column axis is declared by the view's LOGICAL shape, not by its strides,
+// so it cannot be read off the lowered stream: sla_view_lower() merges, and a
+// contiguous [rows, cols] view merges to a single axis of rows*cols, which
+// would give rows = 1 and throw the row structure away.
+//
+// Trailing size-1 axes are stripped first. They carry no addresses, but leaving
+// them in makes shape[ndim-1] == 1, hence rows == numel -- which overruns
+// a_ptrs by a factor of cols. That was the bug; merging is not the fix.
+static inline uint32_t sla_view_cols(const sla_view_t * const v) {
+    uint32_t last = v->ndim;
+    while (last > 1 && v->shape[last - 1] == 1) --last;
+    return v->shape[last - 1];
+}
+
 // ---------------------------------------------------------------------------
 //  dense -> CSR
 // ---------------------------------------------------------------------------
@@ -125,13 +139,40 @@ static inline uint32_t sla_contiguous_c(
 // pipeline actually sees (~2.8%) the whole pass is a few hundred cycles, which
 // is why sla/lif_csr's compaction is single-core too.
 //
-// Returns nnz. `a_idcs` is uint16, so the column axis must be < 65536 long.
+// Returns nnz, or 0 if the view could not be lowered, needs a lane repack, or
+// has a zero extent. `a_idcs` is uint16, so the column axis must be < 65536.
+//
+// ---------------------------------------------------------------------------
+//  The capacity argument, and why it is checked per ROW
+// ---------------------------------------------------------------------------
+// `cap` is the capacity of a_vals/a_idcs in elements. The container is sized by
+// datagen from the MEASURED nnz plus ONE ROW of slack, not from the worst case
+// rows*cols: worst case is 2.25x the dense operand and does not fit the heap at
+// the bench large rung, which would have failed exactly the sparse cells the
+// measurement is about.
+//
+// With that sizing the per-row test below never fires on data the header was
+// generated from -- nnz_so_far <= nnz_total and cap == nnz_total + cols, so
+// nnz_so_far + cols <= cap always. It fires only if the compiled-in k_src and
+// the compiled-in CSR_CAP disagree, which `data.h` being emitted from one
+// datagen run rules out. It is there so that a violation is loud instead of a
+// silent write past the end of the buffer.
+//
+// Two things it must NOT be. It must not be a per-ELEMENT test: `x != 0.0 &&
+// nnz < cap` measured 2300 cycles more at [96,8] with 18 nnz (11316 against
+// 9016, 3.0 cyc/element over 768), because the short circuit does not keep the
+// second compare off a hot loop that is only five instructions long. And it
+// must not `return` from inside the loop: the read stream is armed, and a read
+// stream that is armed and then abandoned stays busy forever -- the next scfgri
+// to it never returns and the core hangs with no error of any kind. So the
+// overflow path drains the rest of the stream before it leaves.
 static inline uint32_t sla_to_sparse_csr(
     const sla_view_t * const v,
     const double * const     src,
     double * const           a_vals,
     uint16_t * const         a_idcs,
-    uint32_t * const         a_ptrs
+    uint32_t * const         a_ptrs,
+    uint32_t const           cap
 ) {
     // The CSR side is always scalar fp64: a_vals holds one double per nonzero,
     // and a_idcs indexes the *dense* operand's word stream, whose lane packing
@@ -141,10 +182,15 @@ static inline uint32_t sla_to_sparse_csr(
     sla_stream_t rd;
     if (sla_view_lower(&rd, v)) return 0;
 
-    uint32_t const cols = v->shape[v->ndim - 1];
+    // See sla_view_cols(): the column axis is logical, and trailing size-1 axes
+    // have to be stripped or rows == numel and a_ptrs overruns.
+    uint32_t const cols = sla_view_cols(v);
+    if (!cols || !rd.words) return 0;   // a zero extent arms bound = 0xFFFFFFFF
+                                        // and leaves an un-drained stream: the
+                                        // documented hang, not a wrong answer.
     uint32_t const rows = rd.words / cols;
 
-    uint32_t nnz = 0;
+    uint32_t nnz = 0, overflow = 0, done = 0;
     a_ptrs[0] = 0;
 
     SLA_SSR_ARM(rd, 0, __RT_SSSR_REG_RPTR_0, src);
@@ -157,6 +203,7 @@ static inline uint32_t sla_to_sparse_csr(
     // is the only way to rule that out.
     register double x asm("ft3");
     for (uint32_t r = 0; r < rows; ++r) {
+        if (nnz + cols > cap) { overflow = 1; break; }
         for (uint32_t c = 0; c < cols; ++c) {
             // Reading ft0 pops the stream; fmv.d is the cheapest way to get one
             // element out of it and into the integer-side comparison below.
@@ -168,25 +215,34 @@ static inline uint32_t sla_to_sparse_csr(
             }
         }
         a_ptrs[r + 1] = nnz;
+        done = r + 1;
     }
+    // Leave the stream empty whatever happened above: an armed read stream that
+    // still holds elements never goes idle, and the next core to configure that
+    // SSR blocks forever.
+    for (uint32_t i = done * cols; i < rd.words; ++i)
+        asm volatile ("fmv.d %[x], ft0" : [x]"=f"(x));
     __RT_SSSR_BLOCK_END
 
-    return nnz;
+    return overflow ? 0 : nnz;
 }
 
-// Plain-C reference, for the same reason as sla_contiguous_c: it isolates what
-// the streaming buys on a loop whose body cannot be frep'd anyway.
+// Plain-C reference for the same operation, and the number the SSR version is
+// quoted against. Same signature, so main.c's call site is unconditional.
+// No stream to drain here, so the overflow path is a plain return.
 static inline uint32_t sla_to_sparse_csr_c(
     const sla_view_t * const v,
     const double * const     src,
     double * const           a_vals,
     uint16_t * const         a_idcs,
-    uint32_t * const         a_ptrs
+    uint32_t * const         a_ptrs,
+    uint32_t const           cap
 ) {
     sla_stream_t rd;
     if (v->lanes > 1 || sla_view_lower(&rd, v)) return 0;
 
-    uint32_t const cols = v->shape[v->ndim - 1];
+    uint32_t const cols = sla_view_cols(v);
+    if (!cols || !rd.words) return 0;
     uint32_t const rows = rd.words / cols;
 
     uint32_t idx[SLA_SSR_DIM] = {0, 0, 0, 0};
@@ -194,6 +250,7 @@ static inline uint32_t sla_to_sparse_csr_c(
     a_ptrs[0] = 0;
 
     for (uint32_t r = 0; r < rows; ++r) {
+        if (nnz + cols > cap) return 0;
         for (uint32_t c = 0; c < cols; ++c) {
             double const x = src[off];
             if (x != 0.0) {
