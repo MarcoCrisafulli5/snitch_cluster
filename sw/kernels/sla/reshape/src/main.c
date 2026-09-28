@@ -9,6 +9,7 @@
 //   bridge   x.transpose(4,3).reshape(T,B,C,N)          -> what sla/lif reads
 //   bvals    v.reshape(seq,hd//L,L).permute(1,0,2)      -> what sla/snn reads
 //   csr      k.transpose(-2,-1).to_sparse_csr()         -> a_vals/a_idcs/a_ptrs
+//   spike    s[:, :words].to_sparse_csr(), fp16x4 spikes -> scaled idx + ptr
 //
 // Before any of them runs, sla_view_selftest() checks that the view descriptor
 // reproduces SSR configurations that are already known to work -- lif.h's 3D
@@ -16,6 +17,8 @@
 // for register. Stride errors fail silently on this hardware (no fault, no
 // crash, just wrong data), so an abstraction that generates SSR configs has to
 // prove itself against configs that predate it.
+//
+// One kernel variant per binary, so the goldens are the only check on each.
 
 #include "snrt.h"
 #include "stddef.h"
@@ -25,7 +28,24 @@
 #include "sla_view.h"
 #include "reshape.h"
 
-#define DMA_CORE NUM_WORKERS
+// Not NUM_WORKERS: with fewer than 8 workers that would be a compute core.
+#define IS_DMA_CORE() snrt_is_dm_core()
+
+// Both materialising kernels bind together. The spike compaction is integer
+// work with no plain-C twin, so it is the same in both arms.
+#if   RESHAPE_KERNEL == RESHAPE_KERNEL_SSR
+    #define KTYPE_CONTIG sla_contiguous
+    #define KTYPE_CSR    sla_to_sparse_csr
+    #define KTYPE_SPIKE  sla_to_spike_csr_fp16x4
+    #define MODE_NAME    "ssr"
+#elif RESHAPE_KERNEL == RESHAPE_KERNEL_PLAIN_C
+    #define KTYPE_CONTIG sla_contiguous_c
+    #define KTYPE_CSR    sla_to_sparse_csr_c
+    #define KTYPE_SPIKE  sla_to_spike_csr_fp16x4
+    #define MODE_NAME    "plain_c"
+#else
+    #error "RESHAPE_KERNEL is not a value datagen.py emits -- check kernel in data/params.json"
+#endif
 
 #if LANES == 1
 typedef double lane_t;
@@ -40,41 +60,63 @@ typedef __fp16 lane_t;
 static_assert(sizeof(lane_t) * LANES == sizeof(double),
               "LANES lanes of lane_t must exactly fill one 64-bit word");
 
-#define CSR_MAX_NNZ (CSR_ROWS * CSR_COLS)
-
 // Longest stream the selftest replays (lif.h's, at TIMESTEPS x WORDS = 4 x 96).
 #define SELFTEST_WORDS 384
+
+// One bit per independent check, reported in `selftest_bits`.
+#define SELFTEST_LIF3D      (1u << 0)   // lif.h's 3D stimulus stream
+#define SELFTEST_LIFCSR2D   (1u << 1)   // lif_csr.h's 2D interleaved chains
+#define SELFTEST_TRANSPOSE  (1u << 2)   // dnn/transpose's write stream
+#define SELFTEST_MERGE1D    (1u << 3)   // ...and its read stream merging to 1D
+#define SELFTEST_CLASSC     (1u << 4)   // the lane-repack detector
+#define SELFTEST_RESHAPE_NO (1u << 5)   // post-permute reshape must NOT be free
+#define SELFTEST_RESHAPE_OK (1u << 6)   // ...and must be free on the result
+#define SELFTEST_SHORT      (1u << 7)   // a worker's kernel came up short
 
 // Outputs, in L3 so verify.py can read them back.
 double   __attribute__((section(".data"))) res_chunk[X_LEN];
 double   __attribute__((section(".data"))) res_bridge[X_LEN];
 lane_t   __attribute__((section(".data"))) res_bvals[BVALS_LEN];
-double   __attribute__((section(".data"))) res_a_vals[CSR_MAX_NNZ];
-uint16_t __attribute__((section(".data"))) res_a_idcs[CSR_MAX_NNZ];
+double   __attribute__((section(".data"))) res_a_vals[CSR_CAP];
+uint16_t __attribute__((section(".data"))) res_a_idcs[CSR_CAP];
 uint32_t __attribute__((section(".data"))) res_a_ptrs[CSR_ROWS + 1];
 uint32_t __attribute__((section(".data"))) res_nnz;
+// Spike leg, per case: count, row pointers, first min(nnz, cap) indices, cycles.
+uint32_t __attribute__((section(".data"))) res_spk_idx[SPK_IDX_TOTAL];
+uint32_t __attribute__((section(".data"))) res_spk_ptr[SPK_CASES * (SPK_ROWS + 1)];
+uint32_t __attribute__((section(".data"))) res_spk_n[SPK_CASES];
+uint32_t __attribute__((section(".data"))) cycle_spk[SPK_CASES];
+// Cases whose kernel wrote idx[cap], the slot just past its capacity.
+uint32_t __attribute__((section(".data"))) spk_guard_errs;
 
 // Worker 0's time and the slowest worker's, per case. The second is the honest
 // one when the split is uneven, which for the chunking permute it badly is.
 uint32_t __attribute__((section(".data"))) cycle_chunk,  cycle_chunk_max,  cycle_chunk_copy;
 uint32_t __attribute__((section(".data"))) cycle_bridge, cycle_bridge_max, cycle_bridge_copy;
 uint32_t __attribute__((section(".data"))) cycle_bvals,  cycle_bvals_max,  cycle_bvals_copy;
-uint32_t __attribute__((section(".data"))) cycle_csr, cycle_csr_c;
+// CSR is single-core: the whole call, and the compaction alone.
+uint32_t __attribute__((section(".data"))) cycle_csr, cycle_csr_copy;
 // Cores that drew work. The chunking permute's outermost axis is num_chunks = 2,
 // so six of eight idle -- a measured argument for dataflow.md's conclusion that
 // this particular permute belongs in a DMA descriptor rather than a kernel.
 uint32_t __attribute__((section(".data"))) busy_chunk, busy_bridge, busy_bvals;
 uint32_t __attribute__((section(".data"))) selftest_errs;
+// Which check failed, as a SELFTEST_* bitmask.
+uint32_t __attribute__((section(".data"))) selftest_bits;
 
 typedef struct {
     double   src [X_LEN];
     double   dst [X_LEN];
     lane_t   vsrc[BVALS_LEN];
     lane_t   vdst[BVALS_LEN];
-    double   ksrc[CSR_MAX_NNZ];
-    double   a_vals[CSR_MAX_NNZ];
-    uint16_t a_idcs[CSR_MAX_NNZ];
+    double   ksrc[CSR_ELEMS];
+    double   a_vals[CSR_CAP];
+    uint16_t a_idcs[CSR_CAP];
     uint32_t a_ptrs[CSR_ROWS + 1];
+    double   spk_src[SPK_SRC_WORDS];
+    uint32_t spk_idx[SPK_CAP_MAX + 1];      // +1: the overflow sentinel
+    uint32_t spk_ptr[SPK_ROWS + 1];
+    uint32_t spk_n;
     double   st_ref[SELFTEST_WORDS];    // selftest: hand-written config's output
     double   st_got[SELFTEST_WORDS];    //           the descriptor's
     uint32_t cycles[NUM_WORKERS];
@@ -140,9 +182,11 @@ static uint32_t seq_differs(
 static uint32_t sla_view_selftest(
     const double * const src,
     double * const       ref,
-    double * const       got
+    double * const       got,
+    uint32_t * const     bits
 ) {
-    uint32_t     errs = 0;
+    uint32_t     errs = 0, e0 = 0;
+    *bits = 0;
     sla_view_t   v;
     sla_stream_t st;
     uint32_t     shape[SLA_MAX_DIM];
@@ -172,6 +216,7 @@ static uint32_t sla_view_selftest(
         drain_copy(n, got);
 
         errs += seq_differs(ref, got, src, n);
+        if (errs != e0) { *bits |= SELFTEST_LIF3D; e0 = errs; }
     }
 
     // -- lif_csr.h's 2D interleaved-chain stream ---------------------------
@@ -194,6 +239,7 @@ static uint32_t sla_view_selftest(
         drain_copy(n, got);
 
         errs += seq_differs(ref, got, src, n);
+        if (errs != e0) { *bits |= SELFTEST_LIFCSR2D; e0 = errs; }
     }
 
     // -- dnn/transpose's stream pair ---------------------------------------
@@ -215,6 +261,7 @@ static uint32_t sla_view_selftest(
         drain_copy(n, got);
 
         errs += seq_differs(ref, got, src, n);
+        if (errs != e0) { *bits |= SELFTEST_TRANSPOSE; e0 = errs; }
 
         // Its matching read stream, ssr0_i = {8, N*8} over {N, M}, is the one
         // place descriptor and hand-written config legitimately differ: a
@@ -224,6 +271,7 @@ static uint32_t sla_view_selftest(
         sla_view_init(&v, 2, shape, 1);
         if (sla_view_lower(&st, &v) || st.ndim != 1) ++errs;
         if (st.words != n || st.stride[0] != sizeof(double)) ++errs;
+        if (errs != e0) { *bits |= SELFTEST_MERGE1D; e0 = errs; }
     }
 
     // -- the class-C detector must actually fire ---------------------------
@@ -240,6 +288,7 @@ static uint32_t sla_view_selftest(
         sla_view_init(&v, 2, shape, LANES);      // untouched: still lowerable
         if (sla_view_repacks(&v))    ++errs;
         if (sla_view_lower(&st, &v)) ++errs;
+        if (errs != e0) { *bits |= SELFTEST_CLASSC; e0 = errs; }
     }
 
     return errs;
@@ -254,7 +303,7 @@ static uint32_t sla_view_selftest(
 // 2 if the kernel came up short (a view that failed to lower, which would
 // otherwise show up only as silently missing output).
 //
-// `copy` receives the cycles spent inside sla_contiguous() alone. The caller
+// `copy` receives the cycles spent inside the copy kernel alone. The caller
 // times the whole thing, and the difference is what building and lowering the
 // view costs -- a few hundred cycles of integer work that is fixed per call and
 // therefore dominates at small sizes. In a real pipeline the view is built once
@@ -276,20 +325,21 @@ static uint32_t run_contiguous(
     if (hi == lo) return 0;
 
     uint32_t const lanes = v->lanes ? v->lanes : 1;
-    uint32_t const per   = (sla_view_numel(v) / outer) / lanes;   // words per outer step
+    uint32_t const numel = sla_view_numel(v);
 
-    uint32_t const off   = sla_view_narrow(v, 0, lo, hi - lo);
+    // A split that does not divide would make `per` 0 and the guard vacuous.
+    if (!outer || (numel % outer) || (((numel / outer) % lanes))) return 2;
+    uint32_t const per = (numel / outer) / lanes;
+    if (!per) return 2;
+
+    uint32_t const off = sla_view_narrow(v, 0, lo, hi - lo);
 
     const double * const from =
         (const double *)((const char *)src + off * (sizeof(double) / lanes));
     double * const to = (double *)dst + lo * per;
 
     uint32_t t = __rt_get_timer();
-#if RESHAPE_PLAIN_C
-    uint32_t const words = sla_contiguous_c(v, from, to);
-#else
-    uint32_t const words = sla_contiguous(v, from, to);
-#endif
+    uint32_t const words = KTYPE_CONTIG(v, from, to);
     __rt_fpu_fence_full();
     *copy = __rt_get_timer() - t;
 
@@ -319,7 +369,9 @@ static void publish(
             if (__tcdm.cycles[c] > m) m = __tcdm.cycles[c];
             if (__tcdm.copy  [c] > k) k = __tcdm.copy[c];
             n += (__tcdm.busy[c] != 0);
-            if (__tcdm.busy[c] == 2) ++selftest_errs;   // kernel came up short
+            if (__tcdm.busy[c] == 2) {                  // kernel came up short
+                ++selftest_errs; selftest_bits |= SELFTEST_SHORT;
+            }
         }
         *c0 = __tcdm.cycles[0];
         *cmax  = m;
@@ -332,7 +384,7 @@ static void publish(
 int main() {
     uint32_t const coreid = snrt_cluster_core_idx();
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(__tcdm.src,  x_src, sizeof(x_src), 0);
         snrt_dma_start_1d(__tcdm.vsrc, v_src, sizeof(v_src), 0);
         snrt_dma_start_1d(__tcdm.ksrc, k_src, sizeof(k_src), 0);
@@ -341,7 +393,8 @@ int main() {
     snrt_cluster_hw_barrier();
 
     if (coreid == 0)
-        selftest_errs = sla_view_selftest(__tcdm.src, __tcdm.st_ref, __tcdm.st_got);
+        selftest_errs = sla_view_selftest(__tcdm.src, __tcdm.st_ref,
+                                          __tcdm.st_got, &selftest_bits);
     snrt_cluster_hw_barrier();
 
     sla_view_t v;
@@ -377,14 +430,18 @@ int main() {
         uint8_t const perm[6] = {0, 2, 3, 1, 4, 5};
         sla_view_permute(&v, perm);
         uint32_t out[5] = {NUM_CHUNKS, BATCH, NUM_HEADS, CHUNK_SIZE * N_TOKENS, HEAD_DIM};
-        if (sla_view_reshape(&v, 5, out) == 0) ++selftest_errs;
+        if (sla_view_reshape(&v, 5, out) == 0) {
+            ++selftest_errs; selftest_bits |= SELFTEST_RESHAPE_NO;
+        }
 
         shape[0] = NUM_CHUNKS; shape[1] = BATCH; shape[2] = NUM_HEADS;
         shape[3] = CHUNK_SIZE; shape[4] = N_TOKENS; shape[5] = HEAD_DIM;
         sla_view_init(&v, 6, shape, 1);              // the materialised result
-        if (sla_view_reshape(&v, 5, out) != 0) ++selftest_errs;   // now free
+        if (sla_view_reshape(&v, 5, out) != 0) {                  // now free
+            ++selftest_errs; selftest_bits |= SELFTEST_RESHAPE_OK;
+        }
     }
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(res_chunk, __tcdm.dst, sizeof(res_chunk), 0);
         snrt_dma_wait_all(0);
     }
@@ -409,7 +466,7 @@ int main() {
     publish(coreid, cycles, copy, busy, &cycle_bridge, &cycle_bridge_max,
             &cycle_bridge_copy, &busy_bridge);
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(res_bridge, __tcdm.dst, sizeof(res_bridge), 0);
         snrt_dma_wait_all(0);
     }
@@ -436,7 +493,7 @@ int main() {
     publish(coreid, cycles, copy, busy, &cycle_bvals, &cycle_bvals_max,
             &cycle_bvals_copy, &busy_bvals);
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(res_bvals, __tcdm.vdst, sizeof(res_bvals), 0);
         snrt_dma_wait_all(0);
     }
@@ -447,34 +504,68 @@ int main() {
     // compaction, so K^T is never materialised. Single-core -- a_ptrs is a
     // running total, and splitting it needs a prefix sum over per-core counts.
     if (coreid == 0) {
-        shape[0] = SEQ_LEN; shape[1] = HEAD_DIM;
+        shape[0] = CSR_COLS; shape[1] = CSR_ROWS;
+        cycles = __rt_get_timer();
         sla_view_init(&v, 2, shape, 1);
         sla_view_transpose(&v, 0, 1);
 
-        // Plain-C reference first, into the same TCDM buffers, for the same
-        // reason lif_csr keeps one: it isolates what streaming buys on a loop
-        // whose body cannot be frep'd anyway. The SSR run below overwrites it.
-        cycles = __rt_get_timer();
-        uint32_t const nnz_c = sla_to_sparse_csr_c(&v, __tcdm.ksrc, __tcdm.a_vals,
-                                                   __tcdm.a_idcs, __tcdm.a_ptrs);
-        cycle_csr_c = __rt_get_timer() - cycles;
-
-        cycles = __rt_get_timer();
-        res_nnz = sla_to_sparse_csr(&v, __tcdm.ksrc, __tcdm.a_vals,
-                                    __tcdm.a_idcs, __tcdm.a_ptrs);
-        cycle_csr = __rt_get_timer() - cycles;
-
-        if (nnz_c != res_nnz) ++selftest_errs;
+        uint32_t const t = __rt_get_timer();
+        res_nnz = KTYPE_CSR(&v, __tcdm.ksrc, __tcdm.a_vals,
+                            __tcdm.a_idcs, __tcdm.a_ptrs, CSR_CAP);
+        cycle_csr_copy = __rt_get_timer() - t;
+        cycle_csr      = __rt_get_timer() - cycles;
     }
     snrt_cluster_hw_barrier();
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(res_a_vals, __tcdm.a_vals, sizeof(res_a_vals), 0);
         snrt_dma_start_1d(res_a_idcs, __tcdm.a_idcs, sizeof(res_a_idcs), 0);
         snrt_dma_start_1d(res_a_ptrs, __tcdm.a_ptrs, sizeof(res_a_ptrs), 0);
         snrt_dma_wait_all(0);
     }
     snrt_cluster_hw_barrier();
+
+    // -- spike -------------------------------------------------------------
+    // One case per density plus `edge` and `overflow`, single-core. Case 0 is
+    // run once untimed first to warm the I-cache.
+    for (uint32_t c = 0; c < SPK_CASES; ++c) {
+        if (IS_DMA_CORE()) {
+            snrt_dma_start_1d(__tcdm.spk_src,
+                              (void *)((const uint16_t *)spk_src + c * SPK_SRC_WORDS * 4),
+                              SPK_SRC_WORDS * sizeof(double), 0);
+            snrt_dma_wait_all(0);
+        }
+        snrt_cluster_hw_barrier();
+
+        if (coreid == 0) {
+            uint32_t const words = spk_words[c], cap = spk_cap[c];
+            if (c == 0)
+                KTYPE_SPIKE(__tcdm.spk_src, SPK_ROWS, SPK_STRIDE, words,
+                            SPK_SCALE, __tcdm.spk_idx, __tcdm.spk_ptr, cap);
+            __tcdm.spk_idx[cap] = 0xDEADBEEFu;
+            uint32_t const t = __rt_get_timer();
+            uint32_t const n = KTYPE_SPIKE(__tcdm.spk_src, SPK_ROWS, SPK_STRIDE,
+                                           words, SPK_SCALE, __tcdm.spk_idx,
+                                           __tcdm.spk_ptr, cap);
+            cycle_spk[c] = __rt_get_timer() - t;
+            if (__tcdm.spk_idx[cap] != 0xDEADBEEFu) ++spk_guard_errs;
+            __tcdm.spk_n = n;
+            res_spk_n[c] = n;
+        }
+        snrt_cluster_hw_barrier();
+
+        if (IS_DMA_CORE()) {
+            uint32_t const n = __tcdm.spk_n, cap = spk_cap[c];
+            uint32_t const kept = n < cap ? n : cap;
+            if (kept)
+                snrt_dma_start_1d(res_spk_idx + spk_off[c], __tcdm.spk_idx,
+                                  kept * sizeof(uint32_t), 0);
+            snrt_dma_start_1d(res_spk_ptr + c * (SPK_ROWS + 1), __tcdm.spk_ptr,
+                              (SPK_ROWS + 1) * sizeof(uint32_t), 0);
+            snrt_dma_wait_all(0);
+        }
+        snrt_cluster_hw_barrier();
+    }
 
     if (coreid != 0) return 0;
 
@@ -496,6 +587,17 @@ int main() {
     }
     for (uint32_t r = 0; r <= CSR_ROWS; ++r)
         if (res_a_ptrs[r] != golden_a_ptrs[r]) ++errs;
+
+    // Spike leg: count and ptrs are true even past cap; min(nnz, cap) indices.
+    errs += spk_guard_errs;
+    for (uint32_t c = 0; c < SPK_CASES; ++c) {
+        if (res_spk_n[c] != spk_nnz[c]) ++errs;
+        uint32_t const kept = spk_nnz[c] < spk_cap[c] ? spk_nnz[c] : spk_cap[c];
+        for (uint32_t i = 0; i < kept; ++i)
+            if (res_spk_idx[spk_off[c] + i] != golden_spk_idx[spk_off[c] + i]) ++errs;
+    }
+    for (uint32_t i = 0; i < SPK_CASES * (SPK_ROWS + 1); ++i)
+        if (res_spk_ptr[i] != golden_spk_ptr[i]) ++errs;
 
     return errs;
 }

@@ -15,25 +15,37 @@
 #include "dma.h"
 #include "data.h"
 
-// SIMD_COLS from data.h; "single" mode emits no define.
-#ifndef SIMD_COLS
-#define SIMD_COLS 1
-#endif
-
-#if SIMD_COLS == 1
+// Engine + lane width from data.h: the one selection block in this file.
+#if   SNN_ENGINE == SNN_ENGINE_ISSR_FADD && SIMD_COLS == 1
     #define KTYPE     __sla_inl_issr_sm16_dv_innerp_d_fadd
-    #define MODE_NAME "scalar fp64"
+    #define MODE_NAME "issr fadd, scalar fp64"
     typedef double lane_t;
-#elif SIMD_COLS == 2
+#elif SNN_ENGINE == SNN_ENGINE_ISSR_FADD && SIMD_COLS == 2
     #define KTYPE     __sla_inl_issr_sm16_dv_innerp_d_fadd_simd32
-    #define MODE_NAME "simd 2x fp32"
+    #define MODE_NAME "issr fadd, simd 2x fp32"
     typedef float lane_t;
-#elif SIMD_COLS == 4
+#elif SNN_ENGINE == SNN_ENGINE_ISSR_FADD && SIMD_COLS == 4
     #define KTYPE     __sla_inl_issr_sm16_dv_innerp_d_fadd_simd16
-    #define MODE_NAME "simd 4x fp16"
+    #define MODE_NAME "issr fadd, simd 4x fp16"
     typedef __fp16 lane_t;
+#elif SNN_ENGINE == SNN_ENGINE_ISSR_FMADD && SIMD_COLS == 1
+    #define KTYPE     __sla_inl_issr_sm16_dv_innerp_d
+    #define MODE_NAME "issr fmadd, scalar fp64"
+    typedef double lane_t;
+#elif SNN_ENGINE == SNN_ENGINE_SSR && SIMD_COLS == 1
+    #define KTYPE     __sla_inl_ssr_sm16_dv_innerp_d
+    #define MODE_NAME "ssr fmadd (no indirection), scalar fp64"
+    typedef double lane_t;
+#elif SNN_ENGINE == SNN_ENGINE_OPT && SIMD_COLS == 1
+    #define KTYPE     __sla_inl_opt_sm16_dv_innerp_d
+    #define MODE_NAME "hand asm, no stream engine, scalar fp64"
+    typedef double lane_t;
+#elif SNN_ENGINE == SNN_ENGINE_PLAIN_C && SIMD_COLS == 1
+    #define KTYPE     __sla_inl_c_sm16_dv_innerp_d
+    #define MODE_NAME "plain C, scalar fp64"
+    typedef double lane_t;
 #else
-    #error "SIMD_COLS must be 1, 2 or 4 - check mode/simd in data/params.json"
+    #error "no kernel for this (engine, mode) - check data/params.json"
 #endif
 
 // Un-interleave selection: (output_mode, mode) collapsed into SNN_UNPACK by
@@ -73,8 +85,16 @@ uint32_t __attribute__((section(".data"))) cycle_count;
 uint32_t __attribute__((section(".data"))) cycle_unpack;
 uint32_t __attribute__((section(".data"))) cycle_unpack_core;
 
-// b_vals element width tracks mode, keeping the buffer and transfer in sync.
-#define VEC_WORDS ((sizeof(b_vals) + sizeof(double) - 1) / sizeof(double))
+// Slowest / fastest worker, kernel-only window.
+uint32_t __attribute__((section(".data"))) cycle_kernel_max;
+uint32_t __attribute__((section(".data"))) cycle_kernel_min;
+
+// Slowest / fastest worker, wide window: DMA pipeline and barriers included.
+uint32_t __attribute__((section(".data"))) cycle_wide_max;
+uint32_t __attribute__((section(".data"))) cycle_wide_min;
+
+// The kernel reads one lane-block of V: SEQ_LEN words, not all of b_vals.
+#define VEC_WORDS SEQ_LEN
 
 typedef struct {
     fscc_mbuf_t mbuf[2];
@@ -83,28 +103,28 @@ typedef struct {
     double res_pack[A_ROWS];
     double res_unp[A_ROWS];
     fscc_info_t fscc;
+    // Per-core windows, reduced on core 0.
+    uint32_t wide_cycles[FS_CORE];
+    uint32_t kernel_cycles[FS_CORE];
 } tcdm_t;
 
 tcdm_t __tcdm __attribute__((section(".tcdm")));
 
 static_assert(sizeof(tcdm_t) <= 128 * 1024, "TCDM overflow (128 kB per cluster)");
 
+// Only the first NUM_WORKERS cores take scoops; the rest still hit the barriers.
 static void __attribute__ ((noinline)) worker_main(uint32_t coreid, uint32_t num_cores) {
-    worker_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, __tcdm.vec, NULL, 0);
+    worker_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, __tcdm.vec, NULL, 0,
+                      coreid < NUM_WORKERS, &__tcdm.kernel_cycles[coreid]);
 }
 
 static void __attribute__ ((noinline)) fs_main(uint32_t coreid, uint32_t num_cores) {
-    snrt_dma_start_1d(__tcdm.vec, b_vals, sizeof(b_vals), 0);
+    snrt_dma_start_1d(__tcdm.vec, b_vals, VEC_WORDS * sizeof(double), 0);
     // a_ptrs+1: scipy indptr[0] is always 0; cluster_spmv.h expects row-end pointers.
     fs_spmv_slice(&__tcdm.fscc, __tcdm.mbuf, 0, A_ROWS, a_ptrs+1, a_idcs, a_vals, res_vals);
 }
 
-#define VERIFY_TOL 0.01
-
-#ifndef VERIFY_VERBOSE
-#define VERIFY_VERBOSE 0
-#endif
-
+// VERIFY_TOL from datagen.py; 0 is an exact check.
 // Compare packed result words against golden_res lane by lane.
 static inline void verify_dd(
     uint32_t const coreid,
@@ -124,10 +144,7 @@ static inline void verify_dd(
         // compare (golden_res already has it applied).
         double got  = (double)lanes[i] * SCALING_FACTOR;
         double want = (double)golden_res[i];
-#if VERIFY_VERBOSE
-        printf("res[%u] = %f (want %f)\n", i, got, want);
-#endif
-            if (fabs(want - got) < VERIFY_TOL) ++corr_cnt;
+        if (fabs(want - got) <= VERIFY_TOL) ++corr_cnt;
     }
 
     __atomic_fetch_add(err_cnt_amo, -corr_cnt, __ATOMIC_RELAXED);
@@ -181,7 +198,22 @@ int main() {
     if (coreid == FS_CORE) fs_main(coreid, num_cores);
     else                   worker_main(coreid, num_cores);
     time = __rt_get_timer() - time;
-    if (coreid == 0) cycle_count = time;
+    if (coreid != FS_CORE) __tcdm.wide_cycles[coreid] = time;
+    snrt_cluster_hw_barrier();
+
+    if (coreid == 0) {
+        cycle_count = __tcdm.kernel_cycles[0];
+        cycle_wide_max = 0; cycle_wide_min = 0xFFFFFFFFu;
+        cycle_kernel_max = 0; cycle_kernel_min = 0xFFFFFFFFu;
+        // Active workers only: a parked core only waits at barriers.
+        for (uint32_t c = 0; c < NUM_WORKERS; ++c) {
+            if (__tcdm.wide_cycles[c] > cycle_wide_max) cycle_wide_max = __tcdm.wide_cycles[c];
+            if (__tcdm.wide_cycles[c] < cycle_wide_min) cycle_wide_min = __tcdm.wide_cycles[c];
+            if (__tcdm.kernel_cycles[c] > cycle_kernel_max) cycle_kernel_max = __tcdm.kernel_cycles[c];
+            if (__tcdm.kernel_cycles[c] < cycle_kernel_min) cycle_kernel_min = __tcdm.kernel_cycles[c];
+        }
+    }
+    snrt_cluster_hw_barrier();
 
     // No-op when interleaved or when one lane per word (the zero control).
     if (SNN_OUT_MODE == SNN_OUT_UNPACKED && SNN_UNPACK != SNN_UNPACK_NONE)

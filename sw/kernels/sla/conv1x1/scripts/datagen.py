@@ -471,8 +471,10 @@ class Conv1x1DataGen(DataGen):
         footprint += (sites * cout_words) * 8         # dense out
         footprint += nnz * (2 if engine == 'innerp' else 4)   # idx_b or idx
         footprint += (sites + 1) * 4                  # ptr
+        footprint += 2 * workers * 4                  # cycles + wide windows
         if fuse_bn:
-            footprint += 2 * cout * itemsize          # kappa, lambda
+            footprint += 2 * out_nnz * itemsize       # kl, per stored value
+            footprint += workers * 4                  # per-worker BN windows
         if out_csr:
             csr_words = (sites * cout + lanes - 1) // lanes
             footprint += csr_words * 8 + (sites * cout) * 2 + (sites + 1) * 4

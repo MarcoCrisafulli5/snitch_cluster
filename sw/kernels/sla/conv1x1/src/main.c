@@ -9,7 +9,7 @@
 //
 // This file is a small pipeline, not a single kernel:
 //
-//     conv  ->  [BN, if fused]  ->  [compact to CSR, if out_format=csr]
+//     conv  ->  [compact to CSR, if layout=csr]  ->  [BN, if fused]
 //
 // The conv stage is one of two engines -- `indir` (explicit slli/add/fld) or
 // `innerp` (sla/snn's fadd_simd inner-product kernel) selected by
@@ -97,7 +97,8 @@ static_assert((uint32_t)(CIN - 1) * COUT_WORDS <= 0xFFFFu,
               "scaled index (channel*COUT_WORDS) must fit uint16 -- PLAN.md S3");
 #endif
 
-#define DMA_CORE NUM_WORKERS
+// Not NUM_WORKERS: with fewer than 8 workers that would be a compute core.
+#define IS_DMA_CORE() snrt_is_dm_core()
 
 // Raw dense kernel output: packed 64-bit words, reinterpreted as lane_t on
 // verify. Always produced; the CSR output (when requested) is compacted from it.
@@ -114,7 +115,12 @@ uint32_t __attribute__((section(".data"))) res_csr_nnz;
 // Per-stage cycle counts of worker 0 (core 0 for the single-core stages).
 uint32_t __attribute__((section(".data"))) cycle_count;    // the conv itself
 uint32_t __attribute__((section(".data"))) cycle_compact;  // CSR compaction
-uint32_t __attribute__((section(".data"))) cycle_bn;       // fused CSR BN
+uint32_t __attribute__((section(".data"))) cycle_bn;       // fused CSR BN, slowest worker
+
+// DMA windows, issue to completion: W+idx+ptr in, kappa/lambda in, result out.
+uint32_t __attribute__((section(".data"))) cycle_dma_in;
+uint32_t __attribute__((section(".data"))) cycle_dma_kl;
+uint32_t __attribute__((section(".data"))) cycle_dma_out;
 
 // The conv splits over sites and CSR rows have unequal length, so worker 0's
 // window is not the kernel's cost. 
@@ -122,6 +128,10 @@ uint32_t __attribute__((section(".data"))) cycle_bn;       // fused CSR BN
 // cycle_min is the fastest worker
 uint32_t __attribute__((section(".data"))) cycle_max;
 uint32_t __attribute__((section(".data"))) cycle_min;
+
+// Wide window: DMA-in to DMA-out of the whole pipeline, barriers included.
+uint32_t __attribute__((section(".data"))) cycle_wide_max;
+uint32_t __attribute__((section(".data"))) cycle_wide_min;
 
 typedef struct {
     double   w[W_WORDS];
@@ -134,15 +144,18 @@ typedef struct {
 #endif
     uint32_t ptr[SITES + 1];
     uint32_t cycles[NUM_WORKERS];   // each worker's own kernel window
-#if CONV_FUSE_BN
-    double   kl[2 * OUT_WORDS];     // interleaved kappa/lambda, from datagen
-#endif
+    uint32_t wide[NUM_WORKERS];     // each worker's wide window
 #if CONV_OUT_CSR
     // CSR_WORDS, not TOTAL: the container holds TOTAL *lanes*, which is
     // TOTAL/SIMD_COLS 64-bit words. See datagen.py.
     double   csr_vals[CSR_WORDS];
     uint16_t csr_idcs[TOTAL];
     uint32_t csr_ptrs[SITES + 1];
+#endif
+    // Last, so fused and unfused builds share the same TCDM layout.
+#if CONV_FUSE_BN
+    double   kl[2 * OUT_WORDS];     // interleaved kappa/lambda, from datagen
+    uint32_t bn[NUM_WORKERS];       // each worker's fused-BN window
 #endif
 } tcdm_t;
 
@@ -180,7 +193,12 @@ static inline uint32_t verify_csr(void) {
 int main() {
     uint32_t coreid = snrt_cluster_core_idx();
 
-    if (coreid == DMA_CORE) {
+    // Every core opens the wide window at the same cycle, before any transfer.
+    snrt_cluster_hw_barrier();
+    volatile uint32_t wide = __rt_get_timer();
+
+    if (IS_DMA_CORE()) {
+        volatile uint32_t t = __rt_get_timer();
         snrt_dma_start_1d(__tcdm.w,   w_vals,   sizeof(w_vals),   0);
 #if CONV_ENGINE == CONV_ENGINE_INNERP
         snrt_dma_start_1d(__tcdm.idx_b, idx_b_vals, sizeof(idx_b_vals), 0);
@@ -188,10 +206,15 @@ int main() {
         snrt_dma_start_1d(__tcdm.idx,   idx_vals,   sizeof(idx_vals),   0);
 #endif
         snrt_dma_start_1d(__tcdm.ptr, ptr_vals, sizeof(ptr_vals), 0);
-#if CONV_FUSE_BN
-        snrt_dma_start_1d(__tcdm.kl, kl_vals, sizeof(kl_vals), 0);
-#endif
         snrt_dma_wait_all(0);
+        cycle_dma_in = __rt_get_timer() - t;
+#if CONV_FUSE_BN
+        // Waited on separately so its cost is its own number.
+        t = __rt_get_timer();
+        snrt_dma_start_1d(__tcdm.kl, kl_vals, sizeof(kl_vals), 0);
+        snrt_dma_wait_all(0);
+        cycle_dma_kl = __rt_get_timer() - t;
+#endif
     }
     snrt_cluster_hw_barrier();          // weights and index structure in TCDM
 
@@ -203,22 +226,22 @@ int main() {
               __tcdm.out + coreid * SITES_PER_CORE * COUT_WORDS,
               SITES_PER_CORE);
     }
+    // Fence before the read, else the timer returns issue time.
+    __rt_fpu_fence_full();
     cycles = __rt_get_timer() - cycles;
     if (coreid < NUM_WORKERS) __tcdm.cycles[coreid] = cycles;
-    __rt_fpu_fence_full();
     snrt_cluster_hw_barrier();          // convolution complete
 
-    // The dense scratch is always DMA'd out and checked against golden_out
-    // golden_out is the pre-BN reference and golden_csr_vals is post-BN.
-    if (coreid == DMA_CORE) {
+#if !CONV_OUT_CSR
+    if (IS_DMA_CORE()) {
+        volatile uint32_t t = __rt_get_timer();
         snrt_dma_start_1d(res_vals, __tcdm.out, sizeof(res_vals), 0);
         snrt_dma_wait_all(0);
+        cycle_dma_out = __rt_get_timer() - t;
     }
     snrt_cluster_hw_barrier();
-
-#if CONV_OUT_CSR
-    // Both stages below are single-core (out_ptrs is a running total) and represent a 
-    // pipeline stage necessary in order to adopt the csr format downstream.
+#else
+    // Single-core: out_ptrs is a running total.
     if (coreid == 0) {
         volatile uint32_t t = __rt_get_timer();
         res_csr_nnz = conv_compact_csr(__tcdm.out, __tcdm.ptr,
@@ -240,27 +263,50 @@ int main() {
         BTYPE(__tcdm.csr_vals + off, __tcdm.csr_vals + off,
               __tcdm.kl + 2 * off, OUT_WORDS_PER_CORE);
     }
-    t_bn = __rt_get_timer() - t_bn;
     __rt_fpu_fence_full();
-    if (coreid == 0) cycle_bn = t_bn;
+    t_bn = __rt_get_timer() - t_bn;
+    if (coreid < NUM_WORKERS) __tcdm.bn[coreid] = t_bn;
     snrt_cluster_hw_barrier();
 #endif
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
+        volatile uint32_t t = __rt_get_timer();
         snrt_dma_start_1d(res_csr_vals, __tcdm.csr_vals, sizeof(res_csr_vals), 0);
         snrt_dma_start_1d(res_csr_idcs, __tcdm.csr_idcs, sizeof(res_csr_idcs), 0);
         snrt_dma_start_1d(res_csr_ptrs, __tcdm.csr_ptrs, sizeof(res_csr_ptrs), 0);
+        snrt_dma_wait_all(0);
+        cycle_dma_out = __rt_get_timer() - t;
+    }
+    snrt_cluster_hw_barrier();
+#endif
+
+    wide = __rt_get_timer() - wide;
+    if (coreid < NUM_WORKERS) __tcdm.wide[coreid] = wide;
+
+#if CONV_OUT_CSR
+    // Dense scratch, for the pre-BN check only: outside the window.
+    if (IS_DMA_CORE()) {
+        snrt_dma_start_1d(res_vals, __tcdm.out, sizeof(res_vals), 0);
         snrt_dma_wait_all(0);
     }
     snrt_cluster_hw_barrier();
 #endif
 
     if (coreid == 0) {
+#if CONV_FUSE_BN
+        cycle_bn = 0;
+        for (uint32_t c = 0; c < NUM_WORKERS; ++c)
+            if (__tcdm.bn[c] > cycle_bn) cycle_bn = __tcdm.bn[c];
+#endif
         cycle_count = cycles;
         cycle_max = 0;
         cycle_min = 0xFFFFFFFFu;
+        cycle_wide_max = 0;
+        cycle_wide_min = 0xFFFFFFFFu;
         for (uint32_t c = 0; c < NUM_WORKERS; ++c) {
             if (__tcdm.cycles[c] > cycle_max) cycle_max = __tcdm.cycles[c];
             if (__tcdm.cycles[c] < cycle_min) cycle_min = __tcdm.cycles[c];
+            if (__tcdm.wide[c] > cycle_wide_max) cycle_wide_max = __tcdm.wide[c];
+            if (__tcdm.wide[c] < cycle_wide_min) cycle_wide_min = __tcdm.wide[c];
         }
         uint32_t errs = verify_dense();
 #if CONV_OUT_CSR

@@ -33,6 +33,9 @@
 #                 (one dense C-wide row per non-empty site, empty_sites
 #                 rows dropped). Use conv_out to represent a BN fed by a conv.
 #   empty_sites   csr only, mask="conv_out": how many site rows are empty.
+#   kl_source     csr only. "host" ships the gathered kappa/lambda stream;
+#                 "expand" builds it on-chip from two fp64 tables
+#                 (bn_csr_expand_*), timed as its own stage. Same golden.
 #   mode          lanes per 64-bit word: fp64, fp32x2, fp16x4.
 #   channels      the BN axis. 768 is the real width.
 #   sites         rows of C values each. BN is elementwise so this only
@@ -302,7 +305,12 @@ class BNDataGen(DataGen):
             report_edge_cases(cases, kap_l, lam_l, x, golden, dt, eps)
 
         itemsize = np.dtype(dt).itemsize
-        validate_tcdm_footprint((2 * x.size + kl.size) * itemsize, silent=True)
+        footprint = (2 * x.size + kl.size) * itemsize
+        validate_tcdm_footprint(footprint, silent=True)
+        # For bench/sweep_bn.py. Dense: nnz is the element count.
+        print(f"STAT nnz={sites * C} elements={sites * C} "
+              f"words_per_core={cwpc} busy_workers={workers} "
+              f"blocks_per_core={blocks} tcdm_bytes={footprint}")
 
         h  = emit_license() + "\n"
         h += f"// Mode: {mode}  ({lanes}x {ctype} per 64-bit word)\n"
@@ -430,10 +438,16 @@ class BNDataGen(DataGen):
               f"{int(np.count_nonzero(ideal != gy))}/{nnz}"
               "  (expected nonzero for fp16: golden follows the hardware)")
 
-        itemsize = np.dtype(dt).itemsize
-        validate_tcdm_footprint(
-            (2 * nnz_words + 2 * C // lanes) * 8 + nnz_pad * 2 + 2 * nnz_words * 8,
-            silent=True)
+        # Must match main.c's tcdm_t. The tables are fp64 whatever the lane dtype.
+        footprint = (4 * nnz_words) * 8                 # x, y, and kl (2 words)
+        if kl_source == 'expand':
+            footprint += 2 * C * 8 + nnz_pad * 2        # fp64 tables + idcs
+        validate_tcdm_footprint(footprint, silent=True)
+
+        # For bench/sweep_bn.py: the measured nnz, not the nominal density.
+        print(f"STAT nnz={nnz} nnz_pad={nnz_pad} nnz_words={nnz_words} "
+              f"words_per_core={wpc} busy_workers={workers} "
+              f"elements={sites * C} tcdm_bytes={footprint}")
 
         h  = emit_license() + "\n"
         h += f"// Mode: {mode}  layout: csr  ({lanes}x {ctype} per 64-bit word)\n"

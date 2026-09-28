@@ -24,8 +24,10 @@ typedef struct {
     uint32_t res_len;
 } fscc_mbuf_t;
 
-// Works on rows within single buffer, distributed by atomic semaphore
-static inline void worker_row_loop(
+// Works on rows within single buffer, distributed by atomic semaphore.
+// An inactive core takes no scoops but must still reach the barriers.
+// Returns the kernel-only cycles, summed over scoops.
+static inline uint32_t worker_row_loop(
     fscc_info_t * const info,
     double * const      tcdm_vec,
     uint16_t * const    tcdm_vec_idcs,
@@ -34,8 +36,11 @@ static inline void worker_row_loop(
     uint32_t const      r_pte,
     double *            res_vals,
     double * const      shifted_tcdm_vals,
-    uint16_t * const    shifted_tcdm_idcs
+    uint16_t * const    shifted_tcdm_idcs,
+    uint32_t const      active
 ) {
+    if (!active) return 0;
+    uint32_t kernel = 0;
     double res_init = 0.0;
     res_vals -= r_start;
     uint32_t scoop_size = ((r_pte-r_start) >> (uint32_t)LOG_SCOOPS_PER_BUF) + 1;
@@ -47,6 +52,7 @@ static inline void worker_row_loop(
         if (r_pte < r_scoop_pte) r_scoop_pte = r_pte;
         uint32_t r_scoop_len = r_scoop_pte - r_scoop;
         uint32_t * rowptrs = info->rowptrs + (int32_t)(r_scoop-1);
+        uint32_t t_kernel = __rt_get_timer();
         KTYPE(
             shifted_tcdm_vals, shifted_tcdm_idcs, rowptrs, r_scoop_len,
             #ifdef SPV
@@ -55,8 +61,12 @@ static inline void worker_row_loop(
             tcdm_vec, 0, res_vals + r_scoop, 1
             #endif
         );
+        // Fence before the read, else the timer returns issue time.
+        __rt_fpu_fence_full();
+        kernel += __rt_get_timer() - t_kernel;
     } while (1);
     //SSR_END
+    return kernel;
 }
 
 // Iterates over buffers as they are filled by FS
@@ -66,8 +76,12 @@ static inline void worker_spmv_slice(
     double * const      tcdm_vec,
     // Extensions for sparse vectors
     uint16_t * const    tcdm_vec_idcs,
-    uint32_t const      tcdm_vec_len
+    uint32_t const      tcdm_vec_len,
+    uint32_t const      active,
+    // Kernel-only cycles, summed over buffers
+    uint32_t * const    kernel_cycles
 ) {
+    uint32_t kernel = 0;
     uint32_t mat_buf_idx = 0;
     uint32_t row_end_last = 0;
     snrt_cluster_hw_barrier();
@@ -79,11 +93,12 @@ static inline void worker_spmv_slice(
         snrt_cluster_hw_barrier();
         uint32_t r_start = info->row_idx_start;
         uint32_t r_pte = info->row_idx_pte;
-        worker_row_loop(
+        kernel += worker_row_loop(
             info, tcdm_vec, tcdm_vec_idcs, tcdm_vec_len,
             r_start, r_pte, mbuf[mat_buf_idx].res,
-            tcdm_vals, tcdm_idcs
+            tcdm_vals, tcdm_idcs, active
         );
+        __rt_fpu_fence_full();
         row_end_last = info->rowptrs[r_pte-1];
         snrt_cluster_hw_barrier();
         mat_buf_idx ^= 1u;
@@ -91,6 +106,7 @@ static inline void worker_spmv_slice(
     __rt_fpu_fence_full();
     snrt_cluster_hw_barrier();
     snrt_cluster_hw_barrier();
+    if (kernel_cycles) *kernel_cycles = kernel;
 }
 
 // Proportion next buffer, waiting for row pointer and data DMA transfers in the process

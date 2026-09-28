@@ -30,7 +30,9 @@ PARAMS = pathlib.Path(__file__).resolve().parent.parent / 'data' / 'params.json'
 
 class Conv1x1Verifier(Verifier):
 
-    OUTPUT_UIDS = ['res_vals', 'cycle_count', 'cycle_max', 'cycle_min']
+    OUTPUT_UIDS = ['res_vals', 'cycle_count', 'cycle_max', 'cycle_min',
+                   'cycle_wide_max', 'cycle_wide_min',
+                   'cycle_dma_in', 'cycle_dma_kl', 'cycle_dma_out']
 
     def __init__(self, *args, **kwargs):
         with PARAMS.open() as f:
@@ -46,7 +48,10 @@ class Conv1x1Verifier(Verifier):
             self.OUTPUT_UIDS = ['res_vals', 'res_csr_vals', 'res_csr_idcs',
                                 'res_csr_ptrs', 'res_csr_nnz',
                                 'cycle_count', 'cycle_compact', 'cycle_bn',
-                                'cycle_max', 'cycle_min']
+                                'cycle_max', 'cycle_min',
+                                'cycle_wide_max', 'cycle_wide_min',
+                                'cycle_dma_in', 'cycle_dma_kl',
+                                'cycle_dma_out']
         super().__init__(*args, **kwargs)
 
     def u16_output(self, uid):
@@ -111,9 +116,21 @@ class Conv1x1Verifier(Verifier):
         # Every stage that costs cycles is reported. A stage missing from this
         # list is a stage being quoted as free.
         total = cmax
+        # The wide window must contain the kernel window. Never phrased
+        # "slowest worker =": ingest.py takes the first match.
+        wmax = int(self.get_output_from_symbol('cycle_wide_max', 'uint32_t')[0])
+        wmin = int(self.get_output_from_symbol('cycle_wide_min', 'uint32_t')[0])
+        if not (wmin >= cmin and wmax >= cmax):
+            print(f"FAIL: wide window [{wmin}, {wmax}] does not contain the "
+                  f"kernel window [{cmin}, {cmax}]")
+            retcode = 1
+
         print(f"stage cycles: conv (worker 0) = {cycles}")
         print(f"              conv, slowest worker = {cmax}, "
               f"fastest worker = {cmin}, imbalance = {cmax - cmin}")
+        print(f"wide window (DMA in + ... + DMA out): max = {wmax}, "
+              f"min = {wmin}, wide - kernel = {wmax - cmax}")
+        comp = bn = 0
         if self.out_csr:
             comp = int(self.get_output_from_symbol('cycle_compact', 'uint32_t')[0])
             total += comp
@@ -121,7 +138,25 @@ class Conv1x1Verifier(Verifier):
             if self.fuse_bn:
                 bn = int(self.get_output_from_symbol('cycle_bn', 'uint32_t')[0])
                 total += bn
-                print(f"              fused CSR BN (core 0, single) = {bn}")
+                print(f"              fused CSR BN (max over workers) = {bn}")
+
+        # A zero where a transfer happens is an untimed stage.
+        d_in = int(self.get_output_from_symbol('cycle_dma_in', 'uint32_t')[0])
+        d_kl = int(self.get_output_from_symbol('cycle_dma_kl', 'uint32_t')[0])
+        d_out = int(self.get_output_from_symbol('cycle_dma_out', 'uint32_t')[0])
+        if d_in == 0 or d_out == 0 or (d_kl == 0) == self.fuse_bn:
+            print(f"FAIL: DMA windows in={d_in} kl={d_kl} out={d_out} do not "
+                  f"match the pipeline (fuse_bn={self.fuse_bn})")
+            retcode = 1
+        # Barriers serialise the stages: less than their sum is a misplaced window.
+        staged = d_in + d_kl + cmax + comp + bn + d_out
+        if wmax < staged:
+            print(f"FAIL: pipeline window {wmax} < sum of its stages {staged}")
+            retcode = 1
+        print(f"dma cycles: in (W+idx+ptr) = {d_in}  kl = {d_kl}  "
+              f"out = {d_out}")
+        print(f"pipeline (wide max) = {wmax}, sum of stages = {staged}, "
+              f"sync = {wmax - staged}")
 
         # `total (sum of stage maxima) = N` is the phrase bench/ingest.py's
         # CYCLE_PATTERNS greps for cycles_total, and `slowest worker = N` the

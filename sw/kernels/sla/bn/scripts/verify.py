@@ -24,9 +24,11 @@ PARAMS = pathlib.Path(__file__).resolve().parent.parent / 'data' / 'params.json'
 
 class BNVerifier(Verifier):
 
-    # cycle_count is listed to read it back from simulation memory and print
-    # it (there is no printf on this branch).
-    OUTPUT_UIDS = ['res_vals', 'cycle_count']
+    # Cycle symbols are listed to read them back and print them (no printf).
+    # cycle_count is worker 0; cycle_max/min reduce over the busy workers.
+    OUTPUT_UIDS = ['res_vals', 'cycle_count', 'cycle_max', 'cycle_min',
+                   'cycle_dma_in', 'cycle_dma_kl', 'cycle_dma_out',
+                   'cycle_wide_max', 'cycle_wide_min']
 
     def __init__(self, *args, **kwargs):
         with PARAMS.open() as f:
@@ -38,7 +40,8 @@ class BNVerifier(Verifier):
         self.dtype = MODE_DTYPE[mode]
         self.layout = cfg.get('layout', 'dense')
         if self.layout == 'csr':
-            self.OUTPUT_UIDS = ['res_vals', 'cycle_count', 'cycle_expand']
+            self.OUTPUT_UIDS = self.OUTPUT_UIDS + [
+                'cycle_expand', 'expand_max', 'expand_min']
         super().__init__(*args, **kwargs)
 
     def get_actual_results(self):
@@ -48,24 +51,48 @@ class BNVerifier(Verifier):
         uid = 'golden_y_vals' if self.layout == 'csr' else 'golden_y'
         return self.get_input_from_symbol(uid, self.dtype)
 
+    def u32(self, uid):
+        return int(self.get_output_from_symbol(uid, 'uint32_t')[0])
+
     def check_results(self, *args):
-        cycles = int(self.get_output_from_symbol('cycle_count', 'uint32_t')[0])
+        cycles = self.u32('cycle_count')
+        cmax, cmin = self.u32('cycle_max'), self.u32('cycle_min')
         if self.layout == 'csr':
-            exp = int(self.get_output_from_symbol('cycle_expand', 'uint32_t')[0])
+            exp = self.u32('cycle_expand')
+            emax, emin = self.u32('expand_max'), self.u32('expand_min')
             src = self.cfg.get('kl_source', 'expand')
             print(f"stage cycles: kappa/lambda expand = {exp}"
                   f"{'  (host-sourced, not built)' if src == 'host' else ''}")
             print(f"              affine map            = {cycles}")
             print(f"              total                 = {cycles + exp}"
                   f"   (layout=csr, kl_source={src})")
+            # Not phrased "slowest worker": bench/ingest.py takes the first match.
+            print(f"expand: max over workers = {emax}  min = {emin}")
         else:
             print(f"cycle_count (worker 0, kernel only) = {cycles}  "
                   f"(layout={self.layout})")
+        print(f"apply:  slowest worker = {cmax}  fastest worker = {cmin}")
+
+        # All three transfers always happen: a zero is an untimed stage.
+        d_in, d_kl = self.u32('cycle_dma_in'), self.u32('cycle_dma_kl')
+        d_out, wmax = self.u32('cycle_dma_out'), self.u32('cycle_wide_max')
+        dma_ok = d_in > 0 and d_kl > 0 and d_out > 0
+        # Barriers serialise the stages, so the wide window holds them all.
+        staged = d_in + d_kl + cmax + d_out + (
+            self.u32('expand_max') if self.layout == 'csr' else 0)
+        print(f"dma cycles: in (x) = {d_in}  kl = {d_kl}  out (y) = {d_out}")
+        print(f"pipeline (wide max) = {wmax}, sum of stages = {staged}, "
+              f"sync = {wmax - staged}")
+        if not dma_ok:
+            print("FAIL: a DMA window reads 0 -- an untimed transfer")
+        if wmax < staged:
+            print(f"FAIL: pipeline window {wmax} < sum of its stages {staged}")
         # CSR: compare only real nonzeros, not the padding.
         if self.layout == 'csr':
             actual, expected = args[0], args[1]
             args = (actual[:len(expected)], expected) + args[2:]
-        return super().check_results(*args, atol=0)
+        retcode = super().check_results(*args, atol=0)
+        return 1 if (not dma_ok or wmax < staged) else retcode
 
 
 if __name__ == "__main__":

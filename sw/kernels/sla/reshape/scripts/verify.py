@@ -27,9 +27,11 @@ class ReshapeVerifier(Verifier):
                    'cycle_chunk', 'cycle_chunk_max', 'cycle_chunk_copy',
                    'cycle_bridge', 'cycle_bridge_max', 'cycle_bridge_copy',
                    'cycle_bvals', 'cycle_bvals_max', 'cycle_bvals_copy',
-                   'cycle_csr', 'cycle_csr_c',
+                   'cycle_csr', 'cycle_csr_copy',
                    'busy_chunk', 'busy_bridge', 'busy_bvals',
-                   'selftest_errs']
+                   'selftest_errs', 'selftest_bits',
+                   'res_spk_idx', 'res_spk_ptr', 'res_spk_n', 'cycle_spk',
+                   'spk_guard_errs']
 
     # from_buffer() knows only uint32_t/float/double/__fp16 and silently returns
     # None for anything else, so uint16 arrays go through numpy directly.
@@ -39,6 +41,15 @@ class ReshapeVerifier(Verifier):
     def u16_input(self, uid):
         elf = Elf(self.args.symbols_bin or self.args.snitch_bin)
         return np.frombuffer(elf.get_raw_symbol_contents(uid), np.uint16)
+
+    # main.c's SELFTEST_* bits, in the same order.
+    BITS = ['lif3d', 'lif_csr2d', 'transpose', 'merge1d', 'classC',
+            'reshape_must_not_be_free', 'reshape_must_be_free',
+            'worker_came_up_short']
+
+    def bit_names(self, bits):
+        on = [n for i, n in enumerate(self.BITS) if bits & (1 << i)]
+        return ', '.join(on) if on else 'none'
 
     def u32(self, uid):
         return int(self.get_output_from_symbol(uid, 'uint32_t')[0])
@@ -78,10 +89,33 @@ class ReshapeVerifier(Verifier):
             print(f"FAIL: res_nnz = {nnz}, expected {len(g_vals)}")
             retcode = 1
 
+        # Spike leg: n is the true count even past cap; only min(nnz, cap)
+        # indices exist.
+        s_n = self.get_output_from_symbol('res_spk_n', 'uint32_t')
+        s_cyc = self.get_output_from_symbol('cycle_spk', 'uint32_t')
+        s_nnz = self.get_input_from_symbol('spk_nnz', 'uint32_t')
+        s_cap = self.get_input_from_symbol('spk_cap', 'uint32_t')
+        s_off = self.get_input_from_symbol('spk_off', 'uint32_t')
+        s_idx = self.get_output_from_symbol('res_spk_idx', 'uint32_t')
+        g_idx = self.get_input_from_symbol('golden_spk_idx', 'uint32_t')
+        cmp('res_spk_n', s_n, s_nnz)
+        cmp('res_spk_ptr', self.get_output_from_symbol('res_spk_ptr', 'uint32_t'),
+            self.get_input_from_symbol('golden_spk_ptr', 'uint32_t'))
+        for c in range(len(s_nnz)):
+            k = int(min(s_nnz[c], s_cap[c]))
+            o = int(s_off[c])
+            cmp(f'res_spk_idx case {c}', s_idx[o:o + k], g_idx[o:o + k])
+        guard = self.u32('spk_guard_errs')
+        if guard:
+            print(f"FAIL: spike kernel wrote past cap in {guard} case(s)")
+            retcode = 1
+
         st = self.u32('selftest_errs')
+        bits = self.u32('selftest_bits')
         if st:
             print(f"FAIL: view descriptor selftest reported {st} mismatches "
                   f"against the hand-written SSR configs")
+            print(f"      failing checks: {self.bit_names(bits)}  (bits 0x{bits:02x})")
             retcode = 1
 
         print()
@@ -89,10 +123,9 @@ class ReshapeVerifier(Verifier):
               f"(lif.h 3D, lif_csr.h 2D, dnn/transpose write, class-C detector)")
         print(f"CSR: nnz = {nnz}")
         print()
-        # "copy" is sla_contiguous() alone on the slowest worker; "slowest" adds
-        # building and lowering the view, which is fixed per call and therefore
-        # dominates at these sizes. A pipeline that builds its views once pays
-        # the first number, not the second.
+        # "copy only" is the copy kernel alone on the slowest worker; "slowest"
+        # adds building and lowering the view, which is fixed per call.
+        # csr is single-core: a_ptrs is a running total across rows.
         print(f"{'case':8s} {'worker 0':>9s} {'slowest':>9s} {'copy only':>10s} "
               f"{'cores busy':>11s}")
         for name in ('chunk', 'bridge', 'bvals'):
@@ -100,10 +133,14 @@ class ReshapeVerifier(Verifier):
                   f"{self.u32('cycle_' + name + '_max'):9d} "
                   f"{self.u32('cycle_' + name + '_copy'):10d} "
                   f"{self.u32('busy_' + name):11d}")
-        c_ssr, c_c = self.u32('cycle_csr'), self.u32('cycle_csr_c')
-        speedup = f"{c_c / c_ssr:.2f}x" if c_ssr else "n/a"
-        print(f"{'csr':8s} {c_ssr:9d} {'(1 core)':>9s}   "
-              f"plain C {c_c}, streamed is {speedup}")
+        print(f"{'csr':8s} {self.u32('cycle_csr'):9d} "
+              f"{self.u32('cycle_csr'):9d} "
+              f"{self.u32('cycle_csr_copy'):10d} "
+              f"{1:11d}")
+        # One line per spike case, for bench/sweep_spike_csr.py.
+        print()
+        for c in range(len(s_nnz)):
+            print(f"SPIKE_CYC case={c} n={int(s_n[c])} cycles={int(s_cyc[c])}")
         return retcode
 
 

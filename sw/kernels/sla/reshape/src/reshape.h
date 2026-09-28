@@ -21,6 +21,10 @@
 //                        with a leading 0 (main.c passes a_ptrs+1 to skip it),
 //                        uint16 column indices ascending within a row, fp64
 //                        values.
+//   sla_to_spike_csr_fp16x4
+//                        the same for a packed fp16x4 SPIKE tensor: indices
+//                        only (every value is 1.0), uint32, pre-scaled to the
+//                        consumer's offset, from a strided 2D window.
 //
 // Reach for these only when the consumer cannot take the view directly. A
 // permute folded into the consumer's own SSR config is free; these are the
@@ -268,4 +272,71 @@ static inline uint32_t sla_to_sparse_csr_c(
         a_ptrs[r + 1] = nnz;
     }
     return nnz;
+}
+
+// ---------------------------------------------------------------------------
+//  packed fp16x4 spikes -> index-only CSR
+// ---------------------------------------------------------------------------
+// The spike counterpart of sla_to_sparse_csr. A LIF lane is exactly +1.0 or
+// +0.0, so there are no values to store and "fired" is "any bit set": the test
+// is integer, on the packed word, and never unpacks a lane.
+//
+// Source: `rows` rows of `words` 64-bit words, `stride` words apart. Per set
+// lane it emits (word*4 + lane) * scale, ascending within a row; ptr[0] = 0.
+// A group of SLA_SPIKE_GROUP words is tested with one branch, then each word,
+// then each lane. Every call starts its own ptr at 0, so cores can compact
+// disjoint windows independently.
+//
+// Returns the nonzero count; past `cap` it counts but stops storing, so
+// return > cap flags an overflow. A -0.0 lane would read as a spike.
+#define SLA_SPIKE_LANES 4
+#define SLA_SPIKE_GROUP 4
+
+static inline uint32_t sla_spike_emit_word(
+    uint32_t const lo, uint32_t const hi, uint32_t const base,
+    uint32_t const scale, uint32_t * const idx, uint32_t n, uint32_t const cap
+) {
+    if (lo & 0xFFFFu) { if (n < cap) idx[n] = (base + 0) * scale; ++n; }
+    if (lo >> 16)     { if (n < cap) idx[n] = (base + 1) * scale; ++n; }
+    if (hi & 0xFFFFu) { if (n < cap) idx[n] = (base + 2) * scale; ++n; }
+    if (hi >> 16)     { if (n < cap) idx[n] = (base + 3) * scale; ++n; }
+    return n;
+}
+
+static uint32_t __attribute__((noinline)) sla_to_spike_csr_fp16x4(
+    const double * const src,
+    uint32_t const       rows,
+    uint32_t const       stride,
+    uint32_t const       words,
+    uint32_t const       scale,
+    uint32_t * const     idx,
+    uint32_t * const     ptr,
+    uint32_t const       cap
+) {
+    const uint32_t * const s32 = (const uint32_t *)src;
+    uint32_t const whole = words - words % SLA_SPIKE_GROUP;
+    uint32_t n = 0;
+    ptr[0] = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t * const row = s32 + 2 * r * stride;
+        uint32_t w = 0;
+        for (; w < whole; w += SLA_SPIKE_GROUP) {
+            const uint32_t * const g = row + 2 * w;
+            if (!(g[0] | g[1] | g[2] | g[3] | g[4] | g[5] | g[6] | g[7])) continue;
+            for (uint32_t k = 0; k < SLA_SPIKE_GROUP; ++k) {
+                uint32_t const lo = g[2 * k], hi = g[2 * k + 1];
+                if (lo | hi)
+                    n = sla_spike_emit_word(lo, hi, (w + k) * SLA_SPIKE_LANES,
+                                            scale, idx, n, cap);
+            }
+        }
+        for (; w < words; ++w) {
+            uint32_t const lo = row[2 * w], hi = row[2 * w + 1];
+            if (lo | hi)
+                n = sla_spike_emit_word(lo, hi, w * SLA_SPIKE_LANES,
+                                        scale, idx, n, cap);
+        }
+        ptr[r + 1] = n;
+    }
+    return n;
 }

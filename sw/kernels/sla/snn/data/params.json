@@ -1,6 +1,8 @@
-{   
-    "mode": "fp16x4",
+{
+    "mode": "fp64",
+    "engine": "issr_fadd",
     "output_mode": "interleaved",
+    "num_workers": 2,
     "k": "/repo/sw/kernels/sla/snn/data/k_chunks_transposed.json",
     "v": "/repo/sw/kernels/sla/snn/data/v_chunks.json",
     "scaling_factor": 0.5,
@@ -8,12 +10,11 @@
     "chunk": 0,
     "batch": 0,
     "head": 1,
-    "stimulus": "real",
-    "density": 0.5,
+    "stimulus": "synthetic",
+    "density": 0.028,
     "seed": 0,
-    "synth_head_dim": 48,
-    "synth_seq": 64,
-
+    "synth_head_dim": 8,
+    "synth_seq": 96,
     "debug": false,
     "debug_size": 128
 }

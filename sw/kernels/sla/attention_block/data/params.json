@@ -1,0 +1,29 @@
+{
+    "mode": "fp16x4",
+
+    "timesteps": 4,
+    "height": 2,
+    "width": 2,
+    "channels": 768,
+    "heads": 8,
+    "chunk_size": 2,
+
+    "cin": 24,
+
+    "tau": 2.0,
+    "v_threshold": 1.0,
+    "v_threshold_attn": 0.5,
+    "v_reset": 0.0,
+    "decay_input": true,
+    "eps": 1e-5,
+
+    "target_x": 0.34,
+    "target_qkv": 0.03,
+    "target_attn": 0.0013,
+    "seed": 0,
+
+    "num_workers": 8,
+    "unroll": 4,
+
+    "section": ".data"
+}

@@ -81,6 +81,7 @@ SN_APPS += $(SN_ROOT)/sw/kernels/sla/reshape
 SN_APPS += $(SN_ROOT)/sw/kernels/sla/snn_merge
 SN_APPS += $(SN_ROOT)/sw/kernels/sla/bn
 SN_APPS += $(SN_ROOT)/sw/kernels/sla/conv1x1
+SN_APPS += $(SN_ROOT)/sw/kernels/sla/attention_block
 SN_APPS += $(SN_ROOT)/sw/kernels/blas/axpy
 SN_APPS += $(SN_ROOT)/sw/kernels/blas/gemm
 SN_APPS += $(SN_ROOT)/sw/kernels/blas/gemv

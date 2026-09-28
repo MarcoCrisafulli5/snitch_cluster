@@ -44,21 +44,28 @@ static_assert(WORDS % (NUM_WORKERS * UNROLL) == 0,
 static_assert(UNROLL == LIF_KERNEL_UNROLL,
               "UNROLL must match the selected kernel (see datagen.py)");
 
-// DMA core is past the configured workers, not the busy ones (drop_workers
-// can reduce NUM_WORKERS below NUM_WORKERS_CFG).
-#define DMA_CORE NUM_WORKERS_CFG
+// Not NUM_WORKERS_CFG: with fewer than 8 workers that would be a compute core.
+#define IS_DMA_CORE() snrt_is_dm_core()
+
+// The in-binary check is split over the compute cores to cut simulation time;
+// it is outside the timed window.
+#define VERIFY_CORES 8
 
 // Raw kernel output: packed 64-bit words, reinterpreted as lane_t on verify.
 double __attribute__((section(".data"))) res_vals[RES_WORDS];
 
-// Kernel-only cycle count of worker 0, readable from the ELF after a run.
+// Kernel-only cycle counts: worker 0's window, and max/min over workers.
 uint32_t __attribute__((section(".data"))) cycle_count;
+uint32_t __attribute__((section(".data"))) cycle_max;
+uint32_t __attribute__((section(".data"))) cycle_min;
 
 typedef struct {
     double x[RES_WORDS];
     double s[RES_WORDS];
     // Pre-packed constants, replicated per worker to avoid TCDM bank conflicts.
     double k[NUM_WORKERS * LIF_CONST_WORDS];
+    uint32_t cycles[NUM_WORKERS];   // each worker's own kernel window
+    uint32_t errs[VERIFY_CORES];    // each verifier's share of the mismatches
 } tcdm_t;
 
 tcdm_t __tcdm __attribute__((section(".tcdm")));
@@ -77,7 +84,7 @@ static inline uint32_t verify_spikes(uint32_t coreid, uint32_t num_cores) {
 int main() {
     uint32_t coreid = snrt_cluster_core_idx();
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(__tcdm.x, x_vals, sizeof(x_vals), 0);
         snrt_dma_start_1d(__tcdm.k, lif_consts, sizeof(lif_consts), 0);
         snrt_dma_wait_all(0);
@@ -94,18 +101,33 @@ int main() {
               __tcdm.k + coreid * LIF_CONST_WORDS);
     }
     cycles = __rt_get_timer() - cycles;
+    if (coreid < NUM_WORKERS) __tcdm.cycles[coreid] = cycles;
     __rt_fpu_fence_full();
     snrt_cluster_hw_barrier();          // spikes complete
 
-    if (coreid == DMA_CORE) {
+    if (IS_DMA_CORE()) {
         snrt_dma_start_1d(res_vals, __tcdm.s, sizeof(res_vals), 0);
         snrt_dma_wait_all(0);
     }
     snrt_cluster_hw_barrier();          // results visible in L3
 
+    // Compute cores only, and never more of them than errs[] has room for.
+    if (snrt_is_compute_core() && coreid < VERIFY_CORES)
+        __tcdm.errs[coreid] = verify_spikes(coreid, VERIFY_CORES);
+    snrt_cluster_hw_barrier();          // every share counted
+
     if (coreid == 0) {
         cycle_count = cycles;
-        return verify_spikes(0, 1);
+        cycle_max = 0;
+        cycle_min = 0xFFFFFFFFu;
+        for (uint32_t c = 0; c < NUM_WORKERS; ++c) {
+            if (__tcdm.cycles[c] > cycle_max) cycle_max = __tcdm.cycles[c];
+            if (__tcdm.cycles[c] < cycle_min) cycle_min = __tcdm.cycles[c];
+        }
+        uint32_t errs = 0;
+        for (uint32_t c = 0; c < VERIFY_CORES; ++c) errs += __tcdm.errs[c];
+        // Clamped: the exit code truncates to 8 bits.
+        return errs > 255u ? 255u : errs;
     }
     return 0;
 }
